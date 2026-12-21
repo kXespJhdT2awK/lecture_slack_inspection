@@ -3,8 +3,8 @@
 本番の判定のコード（`lambda/app_inspect/services/violation_detector.py` の `ViolationDetector`）を、そのまま [promptfoo](https://promptfoo.dev) から呼んで評価します。
 プロンプトだけを評価するのではなく、本番と同じ 2 段の判定（Decisions API → 条文の選択、失敗時の予備経路）を通すので、評価の結果がそのまま本番の判定の精度になります。
 
-- 対象の方式: `decisions`（新方式・本番）、`luna`（予備経路だけ）、`llm_score`（旧方式）。新しい方式（例: Amazon Bedrock）を `ViolationDetector` に足せば、同じ評価をそのまま流せます（下の「新しい方式を評価する」）
-- データ: 発注書 PJT04 の評価用データセット（架空の投稿 258 件。6 言語の対訳と言語混在）。**リポジトリには置きません**
+- 対象の方式: `decisions`（新方式・本番）、`luna`（予備経路だけ）、`llm_score`（旧方式）、`bedrock`（Nova Lite / Micro）。すべての方式は `ViolationDetector` で同じ指標を計測できます（下の「新しい方式を評価する」）
+- データ: 発注書 PJT04 の評価用データセット（架空の投稿 354 件。6 言語の対訳と言語混在）。**リポジトリには置きません**
 
 ---
 
@@ -27,9 +27,9 @@
 
 あわせて、間違えた投稿の id ごとに、警告の確率（P(warn)）と条文の候補の上位 3 つを出します。新方式は「違反なし」と判定すると条文を付けない（`article_id` が `null`）ので、取りこぼしの分析には Decisions API の条文の候補を使います。
 
-件数が少ない（言語ごとに 42 件、警告すべきは 22 件前後）ので、**率と件数を必ず並べて**報告してください（1 件で率が約 0.045 動きます）。
+件数が少ない（単一言語は各 58 件、言語混在は 6 件）ので、**率と件数を必ず並べて**報告してください。
 
-単価（USD / 100 万トークン）は `docs/research/20261013_detection_model_migration.md` の 6.2 の値です（`promptfoo/harness.py` の `PRICES`）。
+単価（USD / 100 万トークン）と出典は `promptfoo/harness.py` の `PRICES` を参照してください。
 
 ---
 
@@ -57,14 +57,14 @@ evals/
 `lecture_slack_inspection/` で。
 
 ```bash
-# 1. promptfoo（Node.js 18 以上）
+# 1. promptfoo（Node.js 20 以上）
 cd evals && npm install && cd ..
 
 # 2. Python（判定のコードの依存。uv の例。venv と pip でもよい）
 uv venv --python 3.13 evals/.venv
 uv pip install --python evals/.venv/bin/python -r lambda/requirements.txt pyyaml
 
-# 3. OpenAI の API キー（環境変数）。本番用のキーは使わない
+# 3. OpenAI 経路を評価するときだけ API キーを設定。本番用のキーは使わない
 export OPENAI_API_KEY=sk-...
 ```
 
@@ -77,7 +77,7 @@ API キーは環境変数 `OPENAI_API_KEY` から読みます（無ければ、�
 ```bash
 cd evals/promptfoo
 ../.venv/bin/python load_dataset.py <データセットのパス>/eval_posts.jsonl
-# → datasets/testcases.yaml（258 件）
+# → datasets/testcases.yaml（354 件）
 ```
 
 ---
@@ -88,22 +88,38 @@ cd evals/promptfoo
 cd evals/promptfoo
 export PROMPTFOO_PYTHON=$PWD/../.venv/bin/python   # 判定のコードの依存が入った Python
 export PROMPTFOO_DISABLE_TELEMETRY=1
+export PROMPTFOO_CONFIG_DIR="$PWD/output/.promptfoo"
+mkdir -p output
 
 # 1 回だけ
-npx promptfoo eval --no-cache -o output/results.json
+npx promptfoo eval --filter-providers "^decisions$" --max-concurrency 4 --no-cache -o output/results.json
 
 # 安定性も測る（同じデータを 3 回。費用は 3 倍）
-npx promptfoo eval --repeat 3 --no-cache -o output/results.json
+npx promptfoo eval --filter-providers "^decisions$" --max-concurrency 4 --repeat 3 --no-cache -o output/results.json
 
 # 試しに先頭の数件だけ
-npx promptfoo eval --filter-first-n 5 --no-cache -o output/smoke.json
+npx promptfoo eval --filter-providers "^decisions$" --max-concurrency 4 --filter-first-n 5 --no-cache -o output/smoke.json
 ```
 
 - `--no-cache` を付ける（同じ投稿の 2 回目以降も実際に判定させるため）
-- 同時に判定する数は `promptfooconfig.yml` の `workers`（既定 4）。スロットリング（429）が多いときは下げる
+- 同時に判定する数は `--max-concurrency` で指定する。共有枠では 2〜4 にし、スロットリング（429）が多いときは下げる
 - 方式を替えるときは `promptfooconfig.yml` の `config.mode`（と `model`）を変える。複数の方式を並べて比べるなら、`providers` に `label` を変えて並べる
 - `--share` は使わない（結果に投稿の本文が入るため、外部に送らない）
-- 費用の目安: 新方式で 258 件 × 1 回あたり約 0.14 ドル
+
+### Bedrock で評価する
+
+講座が指定した AWS プロファイルで実行します。Nova Lite は `us.amazon.nova-lite-v1:0`、Nova Micro は `us.amazon.nova-micro-v1:0` を使います。
+
+```bash
+export AWS_PROFILE=lecture-practical-ai-engineering
+export BEDROCK_REGION=us-east-1
+npx promptfoo eval --filter-providers "^nova-lite$" --max-concurrency 4 --repeat 3 --no-cache -o output/nova-lite.json
+npx promptfoo eval --filter-providers "^nova-micro$" --max-concurrency 4 --no-cache -o output/nova-micro.json
+```
+
+各モデルを個別に `summarize.py` に渡します。アプリ側は `DETECTION_MODE=bedrock` で切り替えられます。`BEDROCK_MODEL_ID` の既定は Nova Lite、`BEDROCK_REGION` の既定は `us-east-1` です。評価では provider の `model` と `region` が環境変数より優先されます。Converse の実行には、利用する推論プロファイルと転送先のモデルへの `bedrock:InvokeModel` 権限が必要です。
+
+Bedrock は経路Bと同じプロンプトで警告の要否と条文候補を出し、警告する投稿だけ候補の中から条文を選びます。条文選択が失敗した場合は有効な候補の先頭を使います。Nova v1 では Decisions の P(warn) は得られません。`confidence` は経路 B と同じ固定値です。
 
 ### 結果の見方
 
@@ -124,7 +140,7 @@ npx promptfoo view
 
 - 本番のコードは、判定の段が失敗すると黙って「違反なし」を返す（理由は「LLM判定エラー」で始まる）。評価ではこれを「判定の失敗」とし、`harness.py` が最大 2 回まで判定し直す。それでも失敗したものは `error` として記録する
 - Decisions API が一時的なエラー（429・500・502・503・504）を返したときは、予備経路に切り替える前に、同じ経路で最大 3 回再試行する（`Retry-After` があればその秒数、無ければ 3 秒待つ）。評価の結果が API の混雑に左右されないようにするため。503 は OpenAI の資料で「Model temporarily overloaded」（https://developers.openai.com/api/docs/guides/error-codes ）
-- **本番のコードは再試行しない**（すぐ予備経路に切り替える）。評価の結果は「API が混雑していないとき」の精度で、本番では混雑の分だけ予備経路での判定が混ざる（課題 ISS-33）
+- Bedrock でも、評価時は同じ待ち時間と回数で Converse API の一時的なエラーを再試行する。AWS の認証失敗を検出すると、その評価プロセスでの Converse 呼び出しを停止する。
 
 ---
 

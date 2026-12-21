@@ -3,7 +3,7 @@
 provider.py（promptfoo のプロバイダー）から使う。本番のコードは変えずに、次のことを足す:
 
 - 1 投稿ごとの API の呼び出し（種類・モデル・トークン数・時間・応答コード）の記録
-- Decisions API の一時的なエラー（429・5xx）の再試行。評価の再現性のため、予備経路に切り替える前に同じ経路で
+- Decisions API と Bedrock Converse API の一時的なエラー（429・5xx）の再試行。評価の再現性のため、予備経路に切り替える前に同じ経路で
   再試行する。503 は OpenAI の資料で「Model temporarily overloaded」。Retry-After があればその秒数、
   無ければ RETRY_WAIT_SEC 待つ（https://developers.openai.com/api/docs/guides/error-codes ）。
   本番のコードは再試行しない（docs/requirements/issues.md の ISS-33）
@@ -28,21 +28,33 @@ if str(REPO / "lambda") not in sys.path:
     sys.path.insert(0, str(REPO / "lambda"))
 
 import requests  # noqa: E402
+from botocore.exceptions import ClientError, NoCredentialsError, SSOTokenLoadError, UnauthorizedSSOTokenError  # noqa: E402
 from openai import OpenAI  # noqa: E402
 
 import app_inspect.services.violation_detector as vd  # noqa: E402
 
-MODELS = {"decisions": "gpt-6-luna", "luna": "gpt-6-luna", "llm_score": "gpt-4o-mini"}
+MODELS = {"decisions": "gpt-6-luna", "luna": "gpt-6-luna", "llm_score": "gpt-4o-mini",
+          "bedrock": vd.DEFAULT_BEDROCK_MODEL_ID}
 ERROR_PREFIX = "LLM判定エラー"
 TRANSIENT_STATUS = {429, 500, 502, 503, 504}
 RETRY_WAIT_SEC = 3.0
 MAX_TRANSIENT_RETRIES = 3
+BEDROCK_TRANSIENT_CODES = {"ThrottlingException", "ModelNotReadyException", "ModelTimeoutException",
+                           "InternalServerException", "ServiceUnavailableException"}
+BEDROCK_AUTH_CODES = {"ExpiredToken", "ExpiredTokenException", "InvalidClientTokenId",
+                      "UnrecognizedClientException"}
+BEDROCK_AUTH_FAILURE = "BEDROCK_AWS_CREDENTIALS_UNAVAILABLE"
+_bedrock_auth_failed = threading.Event()
 
 # USD / 100 万トークン（docs/research/20261013_detection_model_migration.md の 6.2）
 PRICES = {
     ("decisions", "gpt-6-luna"): {"in": 0.10, "cached": 0.10, "out": 0.0},
     ("chat", "gpt-6-luna"): {"in": 0.10, "cached": 0.01, "out": 0.50},
     ("chat", "gpt-4o-mini"): {"in": 0.15, "cached": 0.075, "out": 0.60},
+    # Nova v1 オンデマンド（USD / 100 万トークン）。この経路ではプロンプトキャッシュを使わない。
+    # https://aws.amazon.com/cn/campaigns/nc202501/
+    ("bedrock", "us.amazon.nova-micro-v1:0"): {"in": 0.035, "cached": 0.035, "out": 0.14},
+    ("bedrock", "us.amazon.nova-lite-v1:0"): {"in": 0.06, "cached": 0.06, "out": 0.24},
 }
 
 _tl = threading.local()
@@ -82,12 +94,51 @@ class RecordingClient:
         self.chat = _Chat(real.chat)
 
 
+class RecordingBedrockClient:
+    def __init__(self, real):
+        self._real = real
+
+    def converse(self, **kw):
+        for attempt in range(MAX_TRANSIENT_RETRIES + 1):
+            if _bedrock_auth_failed.is_set():
+                raise RuntimeError(BEDROCK_AUTH_FAILURE)
+            t0 = time.monotonic()
+            rec = {"api": "bedrock", "model": kw["modelId"], "in": 0, "cached": 0, "out": 0}
+            try:
+                resp = self._real.converse(**kw)
+            except (NoCredentialsError, SSOTokenLoadError, UnauthorizedSSOTokenError):
+                _bedrock_auth_failed.set()
+                raise
+            except ClientError as e:
+                meta = e.response.get("ResponseMetadata", {})
+                status = meta.get("HTTPStatusCode")
+                code = e.response.get("Error", {}).get("Code")
+                rec.update(status=status, error_code=code, sec=round(time.monotonic() - t0, 3))
+                _calls().append(rec)
+                if code in BEDROCK_AUTH_CODES:
+                    _bedrock_auth_failed.set()
+                    raise
+                if (status not in TRANSIENT_STATUS and code not in BEDROCK_TRANSIENT_CODES
+                        or attempt == MAX_TRANSIENT_RETRIES):
+                    raise
+                wait = _retry_wait(meta.get("HTTPHeaders", {}), header="retry-after")
+                rec["retry_wait_sec"] = wait
+                time.sleep(wait)
+            else:
+                usage = resp.get("usage", {})
+                rec.update(status=resp.get("ResponseMetadata", {}).get("HTTPStatusCode", 200),
+                           sec=round(time.monotonic() - t0, 3),
+                           **{"in": usage.get("inputTokens", 0), "out": usage.get("outputTokens", 0)})
+                _calls().append(rec)
+                return resp
+
+
 _real_post = requests.post
 
 
-def _retry_wait(resp) -> float:
+def _retry_wait(headers, header: str = "Retry-After") -> float:
     try:
-        return max(float(resp.headers.get("Retry-After", "")), RETRY_WAIT_SEC)
+        return max(float(headers.get(header, "")), RETRY_WAIT_SEC)
     except (TypeError, ValueError):
         return RETRY_WAIT_SEC
 
@@ -122,7 +173,7 @@ def _recording_post(url, *args, **kw):
         _calls().append(rec)
         if resp.status_code not in TRANSIENT_STATUS or attempt == MAX_TRANSIENT_RETRIES:
             return resp
-        wait = _retry_wait(resp)
+        wait = _retry_wait(resp.headers)
         rec["retry_wait_sec"] = wait
         time.sleep(wait)
     return resp
@@ -185,31 +236,47 @@ def cost_of(calls: list[dict]) -> float:
 
 
 def detect(text: str, mode: str = "decisions", model: str | None = None, retries: int = 2,
-           prompts_from_head: bool = False) -> dict:
+           prompts_from_head: bool = False, region: str | None = None) -> dict:
     """本番の ViolationDetector で 1 投稿を判定し、評価用の結果を返す（判定の失敗は error に入る）"""
-    model = model or MODELS[mode]
-    client = get_client(prompts_from_head)
+    if mode == "bedrock":
+        if _bedrock_auth_failed.is_set():
+            raise RuntimeError(BEDROCK_AUTH_FAILURE)
+        model = model or vd.bedrock_model_id()
+        with _client_lock:
+            install_patches(prompts_from_head)
+            bedrock = RecordingBedrockClient(vd.create_bedrock_client(region or vd.bedrock_region()))
+        client = None
+    else:
+        model = model or MODELS[mode]
+        client = get_client(prompts_from_head)
+        bedrock = None
+    det = vd.ViolationDetector(openai_client=client, judge_model=model, detection_mode=mode,
+                               bedrock_client=bedrock, bedrock_model=model if bedrock else None)
     last_err = ""
-    calls: list = []
+    _tl.calls = []
+    t0 = time.monotonic()
     for attempt in range(retries + 1):
-        _tl.calls = []
-        det = vd.ViolationDetector(openai_client=client, judge_model=model, detection_mode=mode)
-        t0 = time.time()
         try:
             res = det.detect(text)
         except Exception as e:  # detect は通常は例外を外に出さないが、念のため
-            last_err, calls = f"exception: {e}", list(_tl.calls)
+            last_err = f"exception: {type(e).__name__}" if bedrock else f"exception: {e}"
             continue
-        sec = round(time.time() - t0, 3)
+        if bedrock and _bedrock_auth_failed.is_set():
+            raise RuntimeError(BEDROCK_AUTH_FAILURE)
         calls = list(_tl.calls)
         if res.reason.startswith(ERROR_PREFIX):
             last_err = res.reason[:300]
+            # API のエラーは Converse 呼び出し内で再試行済み。JSON の判定失敗は投稿単位で再試行する。
+            if bedrock and calls and calls[-1].get("error_code"):
+                break
             continue
-        dec = next((c for c in calls if c.get("api") == "decisions" and c.get("status") == 200), {})
+        sec = round(time.monotonic() - t0, 3)
+        dec = next((c for c in reversed(calls) if c.get("api") == "decisions" and c.get("status") == 200), {})
         return {"error": None, "is_violation": bool(res.is_violation), "article_id": res.article_id,
                 "confidence": res.confidence, "method": res.method, "latency_sec": sec,
                 "attempts": attempt + 1, "p_warn": dec.get("p_warn"), "article_top3": dec.get("article_top3"),
                 "calls": calls, "cost_usd": round(cost_of(calls), 7)}
+    calls = list(_tl.calls)
     return {"error": last_err, "is_violation": None, "article_id": None, "confidence": None, "method": None,
-            "latency_sec": None, "attempts": retries + 1, "p_warn": None, "article_top3": None,
+            "latency_sec": None, "attempts": attempt + 1, "p_warn": None, "article_top3": None,
             "calls": calls, "cost_usd": round(cost_of(calls), 7)}
