@@ -12,7 +12,10 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
+import boto3
 import requests
+from botocore.config import Config
+from botocore.exceptions import ClientError
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +23,9 @@ DECISIONS_API_URL = "https://api.openai.com/v1/decisions"
 DECISIONS_MODEL = "gpt-6-luna"
 DECISIONS_TIMEOUT_SECONDS = 10
 DECISION_WARN_THRESHOLD = 0.5
+
+DEFAULT_BEDROCK_MODEL_ID = "us.amazon.nova-lite-v1:0"
+DEFAULT_BEDROCK_REGION = "us-east-1"
 
 TOP_K = 3
 
@@ -99,6 +105,27 @@ def _render_template(template: str, **vars: str) -> str:
     return out
 
 
+def bedrock_enabled() -> bool:
+    return os.getenv("DETECTION_MODE", "").strip().lower() == "bedrock"
+
+
+def bedrock_model_id() -> str:
+    return os.getenv("BEDROCK_MODEL_ID") or DEFAULT_BEDROCK_MODEL_ID
+
+
+def bedrock_region() -> str:
+    return os.getenv("BEDROCK_REGION") or DEFAULT_BEDROCK_REGION
+
+
+@lru_cache
+def create_bedrock_client(region: str):
+    return boto3.client(
+        "bedrock-runtime",
+        region_name=region,
+        config=Config(connect_timeout=5, read_timeout=30, retries={"total_max_attempts": 1}),
+    )
+
+
 @dataclass
 class DetectionResult:
     is_violation: bool
@@ -116,15 +143,22 @@ class ViolationDetector:
         judge_model: str,
         articles_path: Optional[str] = None,
         detection_mode: Optional[str] = None,
+        *,
+        bedrock_client=None,
+        bedrock_model: Optional[str] = None,
+        bedrock_region_name: Optional[str] = None,
     ):
         self.client = openai_client
         self.judge_model = judge_model
+        self.bedrock_client = bedrock_client
+        self.bedrock_model = bedrock_model or bedrock_model_id()
+        self.bedrock_region = bedrock_region_name or bedrock_region()
 
         mode_raw = detection_mode if detection_mode is not None else os.environ.get("DETECTION_MODE")
         mode = mode_raw.strip().lower() if mode_raw else ""
         if not mode:
             mode = "auto"
-        elif mode not in ("auto", "llm_score", "decisions", "luna"):
+        elif mode not in ("auto", "llm_score", "decisions", "luna", "bedrock"):
             logger.warning("Unknown detection mode '%s', falling back to 'auto'", mode_raw)
             mode = "auto"
 
@@ -181,6 +215,9 @@ class ViolationDetector:
         elif self.detection_mode == "luna":
             result = self._judge_by_chat_pipeline(text, articles)
             method = "Luna"
+        elif self.detection_mode == "bedrock":
+            result = self._judge_by_chat_pipeline(text, articles, backend="bedrock")
+            method = "Bedrock"
         else:
             result = self._judge_by_llm(text, articles)
             method = "LLM"
@@ -268,7 +305,7 @@ class ViolationDetector:
                 "reason": f"LLM判定エラー: {e}",
             }
 
-    def _choose_article(self, text: str, candidates: list[dict]) -> dict:
+    def _choose_article(self, text: str, candidates: list[dict], backend: str = "luna") -> dict:
         if not candidates:
             raise ValueError("candidates cannot be empty")
         candidates_text = "\n".join(
@@ -302,13 +339,11 @@ class ViolationDetector:
             },
         }
 
-        resp = self.client.chat.completions.create(
-            model=self.judge_model,
-            messages=[{"role": "user", "content": prompt}],
-            response_format=response_format,
-        )
-        content = (resp.choices[0].message.content or "").strip()
-        r = json.loads(content) if content else {}
+        r = self._request_json(prompt, response_format, backend)
+        if backend == "bedrock" and (
+            r.get("article_id") not in candidate_ids or not isinstance(r.get("reason"), str)
+        ):
+            raise ValueError("Bedrock returned an invalid article choice")
         return {
             "article_id": r.get("article_id"),
             "reason": r.get("reason", ""),
@@ -320,14 +355,15 @@ class ViolationDetector:
         candidate_ids: list[str],
         articles: list,
         fallback_reason: str,
+        backend: str = "luna",
     ) -> tuple[Optional[str], str]:
         article_by_id = {a["id"]: a for a in articles}
         candidate_dicts = [article_by_id[cid] for cid in candidate_ids if cid in article_by_id]
         try:
-            chosen = self._choose_article(text, candidate_dicts)
+            chosen = self._choose_article(text, candidate_dicts, backend)
             return chosen.get("article_id"), chosen.get("reason", "")
         except Exception as e:
-            logger.warning("Article choice failed: %s", e)
+            logger.warning("Article choice failed: %s", type(e).__name__ if backend == "bedrock" else e)
             fallback_id = candidate_dicts[0]["id"] if candidate_dicts else None
             return fallback_id, fallback_reason
 
@@ -431,7 +467,35 @@ class ViolationDetector:
             "candidates": candidate_ids,
         }
 
-    def _judge_by_chat_pipeline(self, text: str, articles: list) -> dict:
+    def _request_json(self, prompt: str, response_format: dict, backend: str) -> dict:
+        if backend == "bedrock":
+            client = self.bedrock_client
+            if client is None:
+                client = create_bedrock_client(self.bedrock_region)
+            # Nova v1 は Structured Outputs 非対応。出力形式を指示し、呼び出し元で検証する。
+            resp = client.converse(
+                modelId=self.bedrock_model,
+                messages=[{"role": "user", "content": [{"text": prompt}]}],
+                inferenceConfig={"maxTokens": 512, "temperature": 0},
+            )
+            if resp.get("stopReason") != "end_turn":
+                raise ValueError(f"Bedrock did not finish the response ({resp.get('stopReason')})")
+            content = "".join(block.get("text", "") for block in resp["output"]["message"]["content"]).strip()
+            fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", content, re.IGNORECASE | re.DOTALL)
+            data = json.loads(fenced.group(1) if fenced else content)
+            if not isinstance(data, dict):
+                raise ValueError("Bedrock did not return a JSON object")
+            return data
+
+        resp = self.client.chat.completions.create(
+            model=self.judge_model,
+            messages=[{"role": "user", "content": prompt}],
+            response_format=response_format,
+        )
+        content = (resp.choices[0].message.content or "").strip()
+        return json.loads(content) if content else {}
+
+    def _judge_by_chat_pipeline(self, text: str, articles: list, backend: str = "luna") -> dict:
         articles_text = _articles_text(articles)
 
         template = _load_prompt("judge_decision.txt")
@@ -465,15 +529,15 @@ class ViolationDetector:
         }
 
         try:
-            resp = self.client.chat.completions.create(
-                model=self.judge_model,
-                messages=[{"role": "user", "content": prompt}],
-                response_format=response_format,
-            )
-            content = (resp.choices[0].message.content or "").strip()
-            r = json.loads(content) if content else {}
-
+            r = self._request_json(prompt, response_format, backend)
             decision = r.get("decision")
+            if backend == "bedrock" and (
+                decision not in ("warn", "safe")
+                or not isinstance(r.get("reason"), str)
+                or not isinstance(r.get("candidates"), list)
+                or any(not isinstance(cid, str) for cid in r["candidates"])
+            ):
+                raise ValueError("Bedrock returned an invalid warning decision")
             is_warn = (decision == "warn")
             step1_reason = r.get("reason", "")
 
@@ -499,12 +563,12 @@ class ViolationDetector:
 
             if is_warn:
                 article_id, step2_reason = self._pick_article(
-                    text, candidate_ids, articles, step1_reason
+                    text, candidate_ids, articles, step1_reason, backend
                 )
-                final_reason = f"[luna] {step2_reason}"
+                final_reason = f"[{backend}] {step2_reason}"
             else:
                 article_id = None
-                final_reason = f"[luna] {step1_reason}"
+                final_reason = f"[{backend}] {step1_reason}"
 
             return {
                 "is_violation": is_warn,
@@ -514,10 +578,14 @@ class ViolationDetector:
                 "candidates": candidate_ids,
             }
         except Exception as e:
+            error = e
+            if backend == "bedrock":
+                # AWS のエラーメッセージには ARN やアカウント ID が入ることがある。
+                error = e.response.get("Error", {}).get("Code") if isinstance(e, ClientError) else type(e).__name__
             return {
                 "is_violation": False,
                 "confidence": 0.0,
                 "article_id": None,
                 "category": None,
-                "reason": f"LLM判定エラー: {e}",
+                "reason": f"LLM判定エラー: {error}",
             }

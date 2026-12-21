@@ -13,6 +13,7 @@ from common.observability import Timer, build_context, emit_metric, log_error, l
 from .components.slack_event_parser import parse_slack_message_event
 from .services.config import load_config, load_signing_secret
 from .services.inspection_flow import handle_edited_message, handle_new_message
+from .services.violation_detector import bedrock_enabled
 from .services.moderation import run_moderation
 from .services.models import ModerationResult
 
@@ -64,7 +65,7 @@ def _build_moderation_executor(
             except Exception as e:
                 log_error(context, action="fetch_local_rules", error=e)
 
-            openai_client = OpenAI(api_key=cfg.openai_api_key)
+            openai_client = None if bedrock_enabled() else OpenAI(api_key=cfg.openai_api_key)
             log_info(context, action="info_text", text=text[:20]) # 違反対象のメッセージ最初の20文字を記録
             
             result = run_moderation(
