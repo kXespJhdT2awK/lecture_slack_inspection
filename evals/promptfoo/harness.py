@@ -262,6 +262,7 @@ def detect(text: str, mode: str = "decisions", model: str | None = None, retries
     _tl.calls = []
     t0 = time.monotonic()
     for attempt in range(retries + 1):
+        first_call = len(_tl.calls)
         try:
             res = det.detect(text)
         except Exception as e:  # detect は通常は例外を外に出さないが、念のため
@@ -270,14 +271,15 @@ def detect(text: str, mode: str = "decisions", model: str | None = None, retries
         if bedrock and _bedrock_auth_failed.is_set():
             raise RuntimeError(BEDROCK_AUTH_FAILURE)
         calls = list(_tl.calls)
+        attempt_calls = calls[first_call:]
         if res.reason.startswith(ERROR_PREFIX):
             last_err = res.reason[:300]
             # API のエラーは Converse 呼び出し内で再試行済み。JSON の判定失敗は投稿単位で再試行する。
-            if bedrock and calls and calls[-1].get("error_code"):
+            if bedrock and attempt_calls and attempt_calls[-1].get("error_code"):
                 break
             continue
         sec = round(time.monotonic() - t0, 3)
-        dec = next((c for c in reversed(calls) if c.get("api") == "decisions" and c.get("status") == 200), {})
+        dec = next((c for c in attempt_calls if c.get("api") == "decisions" and c.get("status") == 200), {})
         return {"error": None, "is_violation": bool(res.is_violation), "article_id": res.article_id,
                 "confidence": res.confidence, "method": res.method, "latency_sec": sec,
                 "attempts": attempt + 1, "p_warn": dec.get("p_warn"), "article_top3": dec.get("article_top3"),
