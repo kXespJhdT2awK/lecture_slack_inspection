@@ -32,6 +32,9 @@ def call_api(prompt: str, options: dict, context: dict) -> dict:
         "tokenUsage": {"prompt": tokens_in, "completion": tokens_out, "total": tokens_in + tokens_out, "cached": cached},
         "cost": result["cost_usd"],
     }
+    repeat_index = (context or {}).get("repeatIndex")
+    if isinstance(repeat_index, int):
+        resp["metadata"] = {"repeat_index": repeat_index}
     if result["latency_sec"] is not None:
         resp["latencyMs"] = int(result["latency_sec"] * 1000)
     return resp

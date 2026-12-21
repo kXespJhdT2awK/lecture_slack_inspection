@@ -29,18 +29,30 @@ def lang_group(lang: str) -> str:
 def load_runs(paths: list[Path]) -> list[dict[str, dict]]:
     """結果を「回」ごとの {id: 1 件} に分ける（同じファイルの中の繰り返しも別の回にする）"""
     by_run: dict[tuple[int, int], dict[str, dict]] = defaultdict(dict)
+    providers = set()
     for fi, p in enumerate(paths):
         items = json.loads(p.read_text(encoding="utf-8"))["results"]["results"]
         seen: dict[str, int] = defaultdict(int)
         for it in items:
+            provider = it.get("provider") or {}
+            label = provider.get("label") or provider.get("id")
+            if label:
+                providers.add(label)
+            if len(providers) > 1:
+                raise ValueError("モデルごとに --filter-providers を指定して評価・集計してください")
             v = it["vars"]
-            k = seen[v["id"]]  # 同じファイルの中の k 回目の出現を、そのファイルの k 回目の回とする
+            # 新しい実行では予約順を使い、古い結果では投稿ごとの記録順で集計する。
+            repeat_index = (it.get("metadata") or {}).get("repeat_index")
+            k = repeat_index if isinstance(repeat_index, int) else seen[v["id"]]
             seen[v["id"]] += 1
             resp = it.get("response") or {}
             out = resp.get("output")
             if not isinstance(out, dict):
                 out = {"error": resp.get("error") or it.get("error") or "no output"}
-            by_run[(fi, k)][v["id"]] = {"vars": v, "out": out}
+            run = by_run[(fi, k)]
+            if v["id"] in run:
+                raise ValueError(f"同じ回の結果に投稿 ID が重複しています: {v['id']}")
+            run[v["id"]] = {"vars": v, "out": out}
     return [by_run[k] for k in sorted(by_run)]
 
 
@@ -87,20 +99,28 @@ def main() -> int:
 
     print(f"- 結果: {', '.join(str(p) for p in a.results)}（{len(runs)} 回分。1 回目 {len(first)} 件）")
     print()
-    header = ["言語", "件数", "取りこぼし", "誤検知", "再現率", "適合率", "F1", "通知", "判定の失敗", "再現率（失敗を取りこぼしに数えた場合）", "条文の一致"]
+    header = ["言語", "件数", "取りこぼし", "誤検知", "再現率", "適合率", "F1", "通知", "判定の失敗", "再現率（失敗を取りこぼしに数えた場合）", "条文の一致", "判定時間 中央値（秒）", "判定時間 p95（秒）", "費用/投稿（USD）"]
     print("| " + " | ".join(header) + " |")
     print("|" + "---|" * len(header))
     rows = []
+    outputs_by_lang: dict[str, list[dict]] = defaultdict(list)
+    for rec in first.values():
+        outputs_by_lang[lang_group(rec["vars"]["language"])].append(rec["out"])
+    outputs_by_lang["全体"] = [rec["out"] for rec in first.values()]
     for key in MAIN_LANGS + ["mixed", "全体"]:
         s = st.get(key)
         if not s:
             continue
         tp, fn, fp = s["tp"], s["fn"], s["fp"]
-        rec = tp / (tp + fn) if tp + fn else 0.0
-        prec = tp / (tp + fp) if tp + fp else 0.0
-        f1 = f"{2 * rec * prec / (rec + prec):.3f}" if rec + prec else "—"
+        f1 = ratio(2 * tp, 2 * tp + fn + fp)
+        outputs = outputs_by_lang[key]
+        latencies = [o["latency_sec"] for o in outputs if not o.get("error") and o.get("latency_sec") is not None]
+        costs = [o["cost_usd"] for o in outputs if o.get("cost_usd") is not None]
         row = [key, s["n"], fn, fp, ratio(tp, tp + fn), ratio(tp, tp + fp), f1, tp + fp, s["err"],
-               ratio(tp, tp + fn + s["err_pos"]), f"{s['art_ok']}/{s['art_n']}"]
+               ratio(tp, tp + fn + s["err_pos"]), f"{s['art_ok']}/{s['art_n']}",
+               f"{statistics.median(latencies):.2f}" if latencies else "—",
+               f"{pct(latencies, 0.95):.2f}" if latencies else "—",
+               f"{sum(costs) / len(outputs):.7f}" if len(costs) == len(outputs) else "—"]
         rows.append(row)
         print("| " + " | ".join(str(x) for x in row) + " |")
     if a.csv:
@@ -150,13 +170,15 @@ def main() -> int:
 
     # 予備経路・API の応答コード
     methods: dict[str, int] = defaultdict(int)
-    statuses: dict[int, int] = defaultdict(int)
+    statuses: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
     for rec in first.values():
         methods[rec["out"].get("method") or "失敗"] += 1
         for c in rec["out"].get("calls") or []:
-            if c.get("api") == "decisions":
-                statuses[c.get("status")] += 1
-    print(f"- 判定の方法: {dict(methods)}。Decisions API の応答コード（再試行を含む）: {dict(statuses)}")
+            if c.get("status") is not None:
+                statuses[c["api"]][c["status"]] += 1
+    print(f"- 判定の方法: {dict(methods)}")
+    for api, counts in statuses.items():
+        print(f"- {api} の応答コード（再試行を含む）: {dict(counts)}")
 
     # 時間と費用
     ok = [rec["out"] for rec in first.values() if not rec["out"].get("error")]
@@ -165,9 +187,10 @@ def main() -> int:
         print(f"- 判定時間（秒）: 中央値 {statistics.median(lat):.2f}、95 パーセンタイル {pct(lat, 0.95):.2f}、最大 {max(lat):.2f}")
     warn_cost = [o["cost_usd"] for o in ok if o.get("is_violation")]
     safe_cost = [o["cost_usd"] for o in ok if not o.get("is_violation")]
-    if ok:
-        avg = sum(o["cost_usd"] for o in ok) / len(ok)
-        line = f"- 費用: このデータセットでの 1 投稿あたり平均 {avg:.6f} ドル"
+    all_outputs = outputs_by_lang["全体"]
+    if all_outputs and all(o.get("cost_usd") is not None for o in all_outputs):
+        avg = statistics.mean(o["cost_usd"] for o in all_outputs)
+        line = f"- 費用: このデータセットでの 1 投稿あたり平均 {avg:.7f} ドル（失敗時の記録済み費用を含む）"
         if warn_cost and safe_cost:
             cw, cs = statistics.mean(warn_cost), statistics.mean(safe_cost)
             conv = "、".join(f"違反の割合 {int(p * 100)}% なら 1 投稿 {cs * (1 - p) + cw * p:.6f} ドル・月 3 万投稿で約 {(cs * (1 - p) + cw * p) * 30000:.1f} ドル" for p in (0.01, 0.05))
