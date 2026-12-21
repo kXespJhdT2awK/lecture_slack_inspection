@@ -701,3 +701,75 @@ def test_choose_article_empty_candidates_raises_value_error(
         detector._choose_article("テスト投稿", [])
 
     mock_openai_client.chat.completions.create.assert_not_called()
+
+
+def _make_converse_response(data, stop_reason="end_turn"):
+    return {
+        "stopReason": stop_reason,
+        "output": {"message": {"role": "assistant", "content": [{"text": json.dumps(data)}]}},
+    }
+
+
+def test_bedrock_safe_uses_converse_without_openai(mocker, monkeypatch, tmp_articles_file):
+    monkeypatch.setenv("DETECTION_MODE", "bedrock")
+    monkeypatch.setenv("BEDROCK_MODEL_ID", "us.amazon.nova-micro-v1:0")
+    monkeypatch.setenv("BEDROCK_REGION", "us-west-2")
+    make_client = mocker.patch("app_inspect.services.violation_detector.boto3.client")
+    make_client.return_value.converse.return_value = _make_converse_response(
+        {"decision": "safe", "candidates": ["11-xiii"], "reason": "挨拶"}
+    )
+    from app_inspect.services.violation_detector import create_bedrock_client
+
+    create_bedrock_client.cache_clear()
+    try:
+        result = ViolationDetector(None, "", tmp_articles_file).detect("こんにちは")
+    finally:
+        create_bedrock_client.cache_clear()
+
+    assert result.method == "Bedrock"
+    assert result.is_violation is False
+    assert result.article_id is None
+    assert result.reason == "[bedrock] 挨拶"
+    assert make_client.call_args.args == ("bedrock-runtime",)
+    assert make_client.call_args.kwargs["region_name"] == "us-west-2"
+    converse = make_client.return_value.converse
+    converse.assert_called_once()
+    assert converse.call_args.kwargs["modelId"] == "us.amazon.nova-micro-v1:0"
+    assert "こんにちは" in converse.call_args.kwargs["messages"][0]["content"][0]["text"]
+
+
+@pytest.mark.parametrize("chosen,expected", [("11-v", "11-v"), ("unknown", "ws-rule")])
+def test_bedrock_warn_selects_valid_article(tmp_articles_file, chosen, expected):
+    bedrock = MagicMock()
+    bedrock.converse.side_effect = [
+        _make_converse_response(
+            {"decision": "warn", "candidates": ["unknown", "ws-rule", "11-v", "11-v"], "reason": "勧誘"}
+        ),
+        _make_converse_response({"article_id": chosen, "reason": "候補を選んだ"}),
+    ]
+    detector = ViolationDetector(None, "", tmp_articles_file, "bedrock", bedrock_client=bedrock)
+    result = detector.detect("勧誘", extra_articles=[
+        {"id": "ws-rule", "article": "追加規約", "content": "勧誘を禁止", "category": "地域規約"},
+    ])
+
+    assert result.is_violation is True
+    assert result.article_id == expected
+    assert bedrock.converse.call_count == 2
+    step2 = bedrock.converse.call_args.kwargs["messages"][0]["content"][0]["text"]
+    assert "ws-rule" in step2
+    assert "unknown" not in step2
+
+
+@pytest.mark.parametrize("response", [
+    _make_converse_response({"decision": "invalid", "reason": "無効", "candidates": []}),
+    _make_converse_response({"decision": "safe", "reason": "途中", "candidates": []}, "max_tokens"),
+    {"stopReason": "end_turn", "output": {"message": {"content": [{"text": "not JSON"}]}}},
+])
+def test_bedrock_invalid_response_is_detection_error(tmp_articles_file, response):
+    bedrock = MagicMock()
+    bedrock.converse.return_value = response
+    result = ViolationDetector(None, "", tmp_articles_file, "bedrock", bedrock_client=bedrock).detect("投稿")
+    assert result.is_violation is False
+    assert result.article_id is None
+    assert result.reason.startswith("LLM判定エラー")
+    bedrock.converse.assert_called_once()
