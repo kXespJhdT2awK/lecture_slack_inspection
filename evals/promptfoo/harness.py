@@ -28,7 +28,13 @@ if str(REPO / "lambda") not in sys.path:
     sys.path.insert(0, str(REPO / "lambda"))
 
 import requests  # noqa: E402
-from botocore.exceptions import ClientError, NoCredentialsError, SSOTokenLoadError, UnauthorizedSSOTokenError  # noqa: E402
+from botocore.exceptions import (  # noqa: E402
+    ClientError,
+    NoCredentialsError,
+    SSOTokenLoadError,
+    TokenRetrievalError,
+    UnauthorizedSSOTokenError,
+)
 from openai import OpenAI  # noqa: E402
 
 import app_inspect.services.violation_detector as vd  # noqa: E402
@@ -106,7 +112,7 @@ class RecordingBedrockClient:
             rec = {"api": "bedrock", "model": kw["modelId"], "in": 0, "cached": 0, "out": 0}
             try:
                 resp = self._real.converse(**kw)
-            except (NoCredentialsError, SSOTokenLoadError, UnauthorizedSSOTokenError):
+            except (NoCredentialsError, SSOTokenLoadError, TokenRetrievalError, UnauthorizedSSOTokenError):
                 _bedrock_auth_failed.set()
                 raise
             except ClientError as e:
