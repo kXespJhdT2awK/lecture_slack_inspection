@@ -162,6 +162,51 @@ npx promptfoo view
 
 ---
 
+## GitHub Actions の回帰評価（O-5）
+
+[Detection evaluation](../.github/workflows/evaluation.yml) は `lambda/app_inspect/services/`、`lambda/common/data/`、`evals/` などが変わった PR と `main` への push で動きます。手動でも実行できます。dry-run は公開済みの架空投稿 [extra_dataset](promptfoo/extra_dataset/) 140 件と [testset3](promptfoo/testset3/) 200 件を `load_dataset.py` で変換し、ラベルと条文、件数、Nova Lite 用の評価設定、閾値を検証します。配布データは GitHub Actions に置きません。
+
+フォークからの PR、`main` 以外の手動実行、またはリポジトリの Actions secret `BEDROCK_EVAL_ROLE_ARN` が未設定の場合は、dry-run の結果と Bedrock 実行を省略した理由を実行サマリーに表示します。[pytest](../.github/workflows/test_lambda.yml) は変更パスや AWS の設定に関係なく全 push・PR で `pytest tests/ -q` を実行します。
+
+同じリポジトリからの PR と `main` の実行では、secret に IAM ロールの ARN があると、GitHub OIDC で一時認証情報を取得します。`DETECTION_MODE=bedrock_translate_or_v2` に相当する設定で Nova Lite を各投稿に1回実行し、`summarize.py` が作る CSV の「全体」行を [閾値](promptfoo/ci_thresholds.yml) と比較します。実測値と基準を実行サマリーに表示し、基準を1つでも外れた場合や結果が欠けた場合は失敗します。
+
+| データセット | 取りこぼし上限 | 再現率下限 | 誤検知上限 | 判定失敗上限 |
+|---|---:|---:|---:|---:|
+| extra_dataset | 1 | 0.984 | 10 | 0 |
+| testset3 | 0 | 0.990 | 22 | 1 |
+
+`extra_dataset` の基準は公開データでの既存の2実行（取りこぼし 1・1 件、誤検知 8・10 件、判定失敗 0 件）に基づきます。`testset3` の既存実行では取りこぼし 0 件、誤検知 22 件、判定失敗 1 件でした。再現率は失敗した違反投稿も分母に含め、CSV と同じ小数3桁で比較します。API の応答にばらつきがあるため、コードが同じでも基準を外れる場合があります。
+
+### AWS の設定
+
+AWS IAM に GitHub Actions の OIDC プロバイダー `token.actions.githubusercontent.com` を登録し、対象ロールの信頼ポリシーに `sts:AssumeRoleWithWebIdentity` を設定します。`aud` は `sts.amazonaws.com`、既定の `sub` 形式では `repo:<OWNER>/<REPO>:ref:refs/heads/main` と `repo:<OWNER>/<REPO>:pull_request` に限定します。リポジトリでカスタムまたは不変の `sub` を使う場合は、その形式に合わせます。ロールの ARN を対象リポジトリの Actions secret `BEDROCK_EVAL_ROLE_ARN` に設定します。フォーク PR に書き込みトークンや secrets を渡す設定は無効のままにします。[GitHub の AWS OIDC 設定](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws)
+
+評価ロールには `bedrock:InvokeModel` を、以下の推論プロファイルと3つの転送先の基盤モデルに許可します。`<ACCOUNT_ID>` はロールを設定する AWS アカウントの ID です。[推論プロファイルの権限](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-prereq.html)、[Nova Lite の転送先](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-nova-lite.html)
+
+```text
+arn:aws:bedrock:us-east-1:<ACCOUNT_ID>:inference-profile/us.amazon.nova-lite-v1:0
+arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-lite-v1:0
+arn:aws:bedrock:us-east-2::foundation-model/amazon.nova-lite-v1:0
+arn:aws:bedrock:us-west-2::foundation-model/amazon.nova-lite-v1:0
+```
+
+### ローカルでの dry-run
+
+リポジトリのルートで、上の手順で作った Python 環境を指定します。
+
+```bash
+export PROMPTFOO_PYTHON="$PWD/evals/.venv/bin/python"
+run_root="$(mktemp -d)"
+for dataset in extra_dataset testset3; do
+  NOVA_COMPARISON_OUTPUT_DIR="$run_root/$dataset" \
+    bash evals/promptfoo/run_nova_comparison.sh --dry-run \
+    "evals/promptfoo/$dataset/posts.jsonl" 1 nova-lite-translate-or-v2
+done
+"$PROMPTFOO_PYTHON" evals/promptfoo/check_ci.py --dry-run "$run_root"
+```
+
+---
+
 ## 判定の失敗と再試行の扱い
 
 - 本番のコードは、判定の段が失敗すると黙って「違反なし」を返す（理由は「LLM判定エラー」で始まる）。評価ではこれを「判定の失敗」とし、`harness.py` が最大 2 回まで判定し直す。それでも失敗したものは `error` として記録する

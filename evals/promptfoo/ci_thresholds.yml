@@ -1,0 +1,16 @@
+# Nova Lite / bedrock_translate_or_v2 の公開データでの実測値。
+# 再現率は判定に失敗した違反投稿も分母に含め、CSV と同じ小数3桁で比較する。
+extra_dataset:
+  posts: 140
+  positives: 63
+  max_misses: 1
+  min_recall: 0.984
+  max_false_positives: 10
+  max_errors: 0
+testset3:
+  posts: 200
+  positives: 100
+  max_misses: 0
+  min_recall: 0.990
+  max_false_positives: 22
+  max_errors: 1

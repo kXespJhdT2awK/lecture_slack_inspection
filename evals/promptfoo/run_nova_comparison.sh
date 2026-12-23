@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+dry_run=false
+if [[ "${1:-}" == "--dry-run" ]]; then
+    dry_run=true
+    shift
+fi
+
 if [[ $# -eq 0 || "${1:-}" == "--help" ]]; then
-    echo "Usage: bash run_nova_comparison.sh <posts.jsonl|--provided> [repeat] [provider label ...]"
+    echo "Usage: bash run_nova_comparison.sh [--dry-run] <posts.jsonl|--provided> [repeat] [provider label ...]"
     exit 0
 fi
 
@@ -24,10 +30,9 @@ fi
 here="$(dirname "${BASH_SOURCE[0]}")"
 cd "$here"
 
-export PROMPTFOO_PYTHON="$PWD/../.venv/bin/python"
+export PROMPTFOO_PYTHON="${PROMPTFOO_PYTHON:-$PWD/../.venv/bin/python}"
 export PROMPTFOO_DISABLE_TELEMETRY=1
-export AWS_PROFILE=lecture-practical-ai-engineering
-export BEDROCK_REGION=us-east-1
+export BEDROCK_REGION="${BEDROCK_REGION:-us-east-1}"
 export AWS_PAGER=""
 
 if (( $# == 0 )); then
@@ -40,9 +45,20 @@ for label in "$@"; do
     esac
 done
 
-aws sts get-caller-identity --region "$BEDROCK_REGION" >/dev/null
-mkdir -p output
-run_dir="$(mktemp -d "$PWD/output/nova-comparison.XXXXXX")"
+if [[ "$dry_run" == false ]]; then
+    if [[ -z "${AWS_ACCESS_KEY_ID:-}" ]]; then
+        export AWS_PROFILE="${AWS_PROFILE:-lecture-practical-ai-engineering}"
+    fi
+    aws sts get-caller-identity --region "$BEDROCK_REGION" >/dev/null
+fi
+
+if [[ -n "${NOVA_COMPARISON_OUTPUT_DIR:-}" ]]; then
+    run_dir="$NOVA_COMPARISON_OUTPUT_DIR"
+    mkdir "$run_dir"
+else
+    mkdir -p output
+    run_dir="$(mktemp -d "$PWD/output/nova-comparison.XXXXXX")"
+fi
 echo "$run_dir"
 export PROMPTFOO_CONFIG_DIR="$run_dir/.promptfoo"
 
@@ -62,6 +78,9 @@ run_dir = Path(sys.argv[1])
 labels = sys.argv[2:]
 config = yaml.safe_load(Path("promptfooconfig.yml").read_text(encoding="utf-8"))
 config["providers"] = [p for p in config["providers"] if p["label"] in labels]
+selected = [p["label"] for p in config["providers"]]
+if len(selected) != len(labels) or set(selected) != set(labels):
+    sys.exit("指定のプロバイダーが設定に一意に定義されていません")
 for provider in config["providers"]:
     provider["id"] = f"file://{Path('provider.py').resolve()}"
 config["tests"] = ["file://testcases.yaml"]
@@ -70,16 +89,26 @@ config["tests"] = ["file://testcases.yaml"]
 )
 PY
 
+if [[ "$dry_run" == true ]]; then
+    exit 0
+fi
+
+if [[ -n "${PROMPTFOO_BIN:-}" ]]; then
+    promptfoo=("$PROMPTFOO_BIN")
+else
+    promptfoo=(npx -y -p node@24 -p promptfoo@0.120.19 promptfoo)
+fi
+
 for label in "$@"; do
     log="$run_dir/$label.log"
     result="$run_dir/$label.json"
     exit_status=0
-    npx -y -p node@24 -p promptfoo@0.120.19 promptfoo eval \
+    "${promptfoo[@]}" eval \
         -c "$run_dir/config.yml" --filter-providers "^$label$" --repeat "$repeats" \
         --max-concurrency 2 --no-cache --no-share --no-table \
         -o "$result" > "$log" 2>&1 || exit_status=$?
     auth_pattern='BEDROCK_AWS_CREDENTIALS_UNAVAILABLE|AccessDeniedException|ExpiredToken|UnauthorizedSSO|InvalidClientTokenId|UnrecognizedClientException'
-    if rg -qi "$auth_pattern" "$log"; then
+    if grep -Eqi "$auth_pattern" "$log"; then
         echo "Bedrock の認証・認可に失敗しました。ログ $log" >&2
         exit 1
     fi
