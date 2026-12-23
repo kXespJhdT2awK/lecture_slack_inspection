@@ -73,18 +73,31 @@ def to_testcases(rows: list[dict], article_ids: set[str]) -> list[dict]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("dataset", type=Path)
-    ap.add_argument("--output", type=Path, default=HERE / "datasets" / "testcases.yaml")
+    ap.add_argument("--output", type=Path, help="既定値（配布データ）: datasets/testcases.yaml")
+    ap.add_argument("--held-out", action="store_true", help="自作の追加データの列を使う（--output が必須）")
     ap.add_argument("--limit", type=int)
     a = ap.parse_args()
+    if a.held_out and a.output is None:
+        ap.error("--held-out には --output を指定してください")
+    output = a.output or HERE / "datasets" / "testcases.yaml"
+    if a.held_out and output.resolve().is_relative_to((HERE / "datasets").resolve()):
+        ap.error("--held-out の出力には datasets/ 以外を指定してください")
     article_ids = {x["id"] for x in json.loads(ARTICLES.read_text(encoding="utf-8"))["articles"]}
     rows = read_rows(a.dataset)
     if a.limit:
         rows = rows[: a.limit]
+    if a.held_out:
+        rows = [{
+            **row,
+            "scenario_id": row["id"],
+            "is_violation": row["expected_is_violation"],
+            "violating_article": row["expected_article"],
+        } for row in rows]
     cases = to_testcases(rows, article_ids)
-    a.output.parent.mkdir(parents=True, exist_ok=True)
-    a.output.write_text(yaml.safe_dump(cases, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(yaml.safe_dump(cases, allow_unicode=True, sort_keys=False), encoding="utf-8")
     n_v = sum(1 for c in cases if c["vars"]["expected_is_violation"])
-    print(f"{len(cases)} 件（警告すべき {n_v}・警告しない {len(cases) - n_v}）を {a.output} に書いた")
+    print(f"{len(cases)} 件（警告すべき {n_v}・警告しない {len(cases) - n_v}）を {output} に書いた")
     return 0
 
 

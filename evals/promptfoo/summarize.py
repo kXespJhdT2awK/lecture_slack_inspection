@@ -22,8 +22,8 @@ MAIN_LANGS = ["ja", "en", "zh", "ar", "fr", "sw"]
 TAGS = ["category", "degree", "intent", "noise", "length"]
 
 
-def lang_group(lang: str) -> str:
-    return lang if lang in MAIN_LANGS else "mixed"
+def lang_group(lang: str, by_language: bool = False) -> str:
+    return lang if by_language or lang in MAIN_LANGS else "mixed"
 
 
 def load_runs(paths: list[Path]) -> list[dict[str, dict]]:
@@ -60,11 +60,11 @@ def ratio(a: int, b: int) -> str:
     return f"{a / b:.3f}" if b else "—"
 
 
-def confusion(run: dict[str, dict]) -> dict[str, dict]:
+def confusion(run: dict[str, dict], by_language: bool = False) -> dict[str, dict]:
     stats: dict[str, dict] = defaultdict(lambda: defaultdict(int))
     for rec in run.values():
         v, o = rec["vars"], rec["out"]
-        for key in (lang_group(v["language"]), "全体"):
+        for key in (lang_group(v["language"], by_language), "全体"):
             s = stats[key]
             s["n"] += 1
             if o.get("error"):
@@ -92,10 +92,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("results", nargs="+", type=Path)
     ap.add_argument("--csv", type=Path, help="言語別の表を CSV にも書く")
+    ap.add_argument("--by-language", action="store_true", help="データに実際に含まれる言語コードで集計する")
     a = ap.parse_args()
     runs = load_runs(a.results)
     first = runs[0]
-    st = confusion(first)
+    st = confusion(first, a.by_language)
 
     print(f"- 結果: {', '.join(str(p) for p in a.results)}（{len(runs)} 回分。1 回目 {len(first)} 件）")
     print()
@@ -105,9 +106,10 @@ def main() -> int:
     rows = []
     outputs_by_lang: dict[str, list[dict]] = defaultdict(list)
     for rec in first.values():
-        outputs_by_lang[lang_group(rec["vars"]["language"])].append(rec["out"])
+        outputs_by_lang[lang_group(rec["vars"]["language"], a.by_language)].append(rec["out"])
     outputs_by_lang["全体"] = [rec["out"] for rec in first.values()]
-    for key in MAIN_LANGS + ["mixed", "全体"]:
+    languages = sorted(set(st) - {"全体"}) if a.by_language else MAIN_LANGS + ["mixed"]
+    for key in languages + ["全体"]:
         s = st.get(key)
         if not s:
             continue
@@ -134,8 +136,8 @@ def main() -> int:
     print()
     print("**間違えた投稿（1 回目）**")
     print()
-    print("| id | 正解 | 判定 | 方法 | P(warn) | 正解の条文 | 判定の条文 | 条文の候補（上位 3） |")
-    print("|---|---|---|---|---|---|---|---|")
+    print("| id | シナリオ | カテゴリ | 正解 | 判定 | 方法 | P(warn) | 正解の条文 | 判定の条文 | 条文の候補（上位 3） |")
+    print("|---|---|---|---|---|---|---|---|---|---|")
     for pid, rec in sorted(first.items()):
         v, o = rec["vars"], rec["out"]
         wrong = o.get("error") or bool(o.get("is_violation")) != bool(v["expected_is_violation"])
@@ -145,7 +147,7 @@ def main() -> int:
             top = ", ".join(f"{x[0]}({x[1]:.2f})" for x in (o.get("article_top3") or []))
             pw = f"{o['p_warn']:.3f}" if isinstance(o.get("p_warn"), (int, float)) else "—"
             got = "失敗" if o.get("error") else ("違反" if o.get("is_violation") else "違反なし")
-            print(f"| {pid} | {'違反' if v['expected_is_violation'] else '違反なし'} | {got} | {o.get('method') or '—'} | {pw} | {v.get('expected_article') or '—'} | {o.get('article_id') or '—'} | {top or '—'} |")
+            print(f"| {pid} | {v['scenario_id']} | {v.get('category') or '—'} | {'違反' if v['expected_is_violation'] else '違反なし'} | {got} | {o.get('method') or '—'} | {pw} | {v.get('expected_article') or '—'} | {o.get('article_id') or '—'} | {top or '—'} |")
 
     # 言語の間の一致
     by_sc: dict[str, dict[str, bool]] = defaultdict(dict)
