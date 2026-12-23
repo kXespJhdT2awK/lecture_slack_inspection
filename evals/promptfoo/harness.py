@@ -245,6 +245,101 @@ def cost_of(calls: list[dict]) -> float:
     return total
 
 
+class VoteDetector(vd.ViolationDetector):
+    """Run the production prompt calls without the early exits or article selection."""
+
+    def _request_bedrock_json(self, prompt, *, max_tokens=512, system=None):
+        result = super()._request_bedrock_json(prompt, max_tokens=max_tokens, system=system)
+        if system == vd._load_prompt(vd._AUTHOR_VERIFICATION_PROMPT):
+            self.verifier_decision = result.get("decision")
+        return result
+
+    def _vote_stage(self, stage, call):
+        for attempt in range(3):
+            try:
+                return call()
+            except ValueError:
+                if attempt == 2:
+                    raise ValueError(f"{stage}: invalid model response") from None
+
+    def collect(self, text, baseline, exact_translate_or):
+        def judge(value, mode):
+            return self._judge_chat_decision(value, self.articles, {}, "bedrock", mode)
+
+        if baseline is None:
+            baseline = self._vote_stage("baseline", lambda: judge(text, "bedrock"))["decision"] == "warn"
+        orig = self._vote_stage("v2 original", lambda: judge(text, "bedrock_translate_or_v2"))
+        translation = self._vote_stage("translation", lambda: self._translate_post_to_english_v2(text))
+        trans = self._vote_stage("v2 translated", lambda: judge(translation, "bedrock_translate_or_v2"))
+        changed = translation.strip() != text.strip()
+        trans_warn = changed and trans["decision"] == "warn"
+        post = {"original": text}
+        if trans_warn and orig["decision"] == "safe":
+            suspect = trans["reason"]
+            post["english_translation"] = translation
+        else:
+            # With no v2 warning, use its original-text hypothesis for this forced call.
+            suspect = orig["reason"]
+
+        def verify():
+            self.verifier_decision = None
+            try:
+                self._verify_author_conduct(post, self.articles, suspect)
+            except ValueError:
+                if self.verifier_decision not in ("warn", "safe"):
+                    raise
+                return False
+            return True
+
+        verification_valid = self._vote_stage("verifier", verify)
+        votes = {
+            "vote_baseline": int(baseline),
+            "vote_v2_orig": int(orig["decision"] == "warn"),
+            "vote_v2_trans": int(trans["decision"] == "warn"),
+            "vote_verifier": int(self.verifier_decision == "warn"),
+            "translation_changed": changed,
+            "verification_valid": verification_valid,
+        }
+        if exact_translate_or:
+            # V1 uses its own translator and the baseline judge on the translation.
+            translated_baseline = False
+            if not baseline:
+                v1 = self._vote_stage("v1 translation", lambda: self._translate_post_to_english(text))
+                if v1.strip() != text.strip():
+                    verdict = self._vote_stage("v1 translated", lambda: judge(v1, "bedrock"))
+                    translated_baseline = verdict["decision"] == "warn"
+            votes["vote_baseline_trans"] = int(translated_baseline)
+        return votes
+
+
+def collect_votes(text: str, model: str | None, region: str | None,
+                  baseline: bool | None = None, exact_translate_or: bool = False) -> dict:
+    if _bedrock_auth_failed.is_set():
+        raise RuntimeError(BEDROCK_AUTH_FAILURE)
+    model = model or vd.bedrock_model_id()
+    det = VoteDetector(
+        openai_client=None, judge_model=model, detection_mode="bedrock",
+        bedrock_client=RecordingBedrockClient(vd.create_bedrock_client(region or vd.bedrock_region())),
+        bedrock_model=model,
+    )
+    _tl.calls = []
+    start = time.monotonic()
+    try:
+        votes = det.collect(text, baseline, exact_translate_or)
+    except Exception as exc:
+        if _bedrock_auth_failed.is_set():
+            raise RuntimeError(BEDROCK_AUTH_FAILURE) from None
+        votes = {}
+        error = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+    else:
+        error = None
+    return {
+        "votes": votes, "error": error, "method": "bedrock_roc",
+        "latency_sec": round(time.monotonic() - start, 3),
+        "calls": list(_tl.calls), "cost_usd": round(cost_of(_tl.calls), 7),
+    }
+
+
 def detect(text: str, mode: str = "decisions", model: str | None = None, retries: int = 2,
            prompts_from_head: bool = False, region: str | None = None) -> dict:
     """本番の ViolationDetector で 1 投稿を判定し、評価用の結果を返す（判定の失敗は error に入る）"""
