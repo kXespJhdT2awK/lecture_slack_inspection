@@ -46,8 +46,10 @@ RETRY_WAIT_SEC = 3.0
 MAX_TRANSIENT_RETRIES = 3
 BEDROCK_TRANSIENT_CODES = {"ThrottlingException", "ModelNotReadyException", "ModelTimeoutException",
                            "InternalServerException", "ServiceUnavailableException"}
-BEDROCK_AUTH_CODES = {"ExpiredToken", "ExpiredTokenException", "InvalidClientTokenId",
-                      "UnrecognizedClientException"}
+BEDROCK_AUTH_CODES = {
+    "AccessDeniedException", "ExpiredToken", "ExpiredTokenException", "InvalidClientTokenId",
+    "UnrecognizedClientException",
+}
 BEDROCK_AUTH_FAILURE = "BEDROCK_AWS_CREDENTIALS_UNAVAILABLE"
 _bedrock_auth_failed = threading.Event()
 

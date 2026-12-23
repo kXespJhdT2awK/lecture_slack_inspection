@@ -3,7 +3,7 @@
 本番の判定のコード（`lambda/app_inspect/services/violation_detector.py` の `ViolationDetector`）を、そのまま [promptfoo](https://promptfoo.dev) から呼んで評価します。
 プロンプトだけを評価するのではなく、本番と同じ 2 段の判定（Decisions API → 条文の選択、失敗時の予備経路）を通すので、評価の結果がそのまま本番の判定の精度になります。
 
-- 対象の方式: `decisions`（新方式・本番）、`luna`（予備経路だけ）、`llm_score`（旧方式）、`bedrock`・`bedrock_multilingual`・`bedrock_translate_or`（Nova Lite / Micro）。すべての方式は `ViolationDetector` で同じ指標を計測できます（下の「新しい方式を評価する」）
+- 対象の方式: `decisions`（新方式・本番）、`luna`（予備経路だけ）、`llm_score`（旧方式）、`bedrock`・`bedrock_multilingual`・`bedrock_translate_or`（Nova Lite / Micro）、`bedrock_translate_or_v2`（Nova Lite）。すべての方式は `ViolationDetector` で同じ指標を計測できます（下の「新しい方式を評価する」）
 - データ: 発注書 PJT04 の評価用データセット（架空の投稿 354 件。6 言語の対訳と言語混在）。**リポジトリには置きません**
 
 ---
@@ -128,6 +128,19 @@ npx promptfoo eval --filter-providers "^nova-micro-multilingual$" --max-concurre
 Bedrock は経路Bと同じプロンプトで警告の要否と条文候補を出し、警告する投稿だけ候補の中から条文を選びます。条文選択が失敗した場合は有効な候補の先頭を使います。Nova v1 では Decisions の P(warn) は得られません。`confidence` は経路 B と同じ固定値です。
 
 `DETECTION_MODE=bedrock_multilingual` は、警告判定と同じ応答の先頭で、判定に関わる投稿内容を短く英語にまとめます。すべての言語と混在投稿を同じ手順で扱い、原文と英語の解釈を参照して、投稿者が実際にした行為、勧誘、規約への質問、第三者の違反報告を区別します。警告時は条文選択にも原文と利用可能な英語の解釈を渡します。1 投稿あたりの Converse の呼び出しは、警告なしで 1 回、警告ありで 2 回です（評価ハーネスの再試行を除く）。
+
+### Nova Lite の3方式を同じ投稿で比較する
+
+追加評価と同じ JSONL 形式のファイルを第1引数に渡します。リポジトリのルートで実行します。
+
+```bash
+bash evals/promptfoo/run_nova_comparison.sh /path/to/posts.jsonl
+bash evals/promptfoo/run_nova_comparison.sh --provided 3 nova-lite-translate-or-v2
+```
+
+第2引数は繰り返し回数（既定は1）、第3引数以降は実行するプロバイダーのラベルです。ラベルを省略すると `nova-lite`、`nova-lite-translate-or`、`nova-lite-translate-or-v2` の順に実行し、各方式の JSON と言語別の Markdown・CSV を `evals/promptfoo/output/nova-comparison.*` に保存します。`--provided` は変換済みの配布データを使います。
+
+`bedrock_translate_or_v2` は、投稿者の行為・対象・根拠を記述してから、条文に沿って判定します。英訳が原文と同じか、非ラテン文字が相当量残っている場合は、指示を補って1回再翻訳します。英訳では行為者、対象、発言の帰属、拒否、明示された意図を保ちます。
 
 ### 結果の見方
 
