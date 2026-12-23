@@ -31,11 +31,11 @@ export BEDROCK_REGION=us-east-1
 export AWS_PAGER=""
 
 if (( $# == 0 )); then
-    set -- nova-lite nova-lite-translate-or nova-lite-translate-or-v2
+    set -- nova-lite nova-lite-translate-or nova-lite-translate-or-v2 nova-lite-translate-or-v3
 fi
 for label in "$@"; do
     case "$label" in
-        nova-lite|nova-lite-translate-or|nova-lite-translate-or-v2) ;;
+        nova-lite|nova-lite-translate-or|nova-lite-translate-or-v2|nova-lite-translate-or-v3) ;;
         *) echo "Unknown provider label: $label" >&2; exit 2 ;;
     esac
 done

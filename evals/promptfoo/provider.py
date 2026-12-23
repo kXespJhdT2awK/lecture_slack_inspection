@@ -1,7 +1,7 @@
 """promptfoo の Python のプロバイダー。本番の判定のコード（ViolationDetector）で 1 投稿を判定する。
 
 promptfooconfig.yml の providers の config:
-  mode: decisions（新方式。既定）／luna（予備経路だけ）／llm_score（旧方式）／bedrock（Nova）／bedrock_multilingual（Nova の多言語判定）／bedrock_translate_or（Nova の英訳を再判定）／bedrock_translate_or_v2（行為の判定基準と英訳再試行を追加）
+  mode: decisions（新方式。既定）／luna（予備経路だけ）／llm_score（旧方式）／bedrock（Nova）／bedrock_multilingual（Nova の多言語判定）／bedrock_translate_or（Nova の英訳を再判定）／bedrock_translate_or_v2（行為の判定基準と英訳再試行を追加）／bedrock_translate_or_v3（v2 のみの警告で投稿者自身の行為を確認）
   model: 判定のモデル（省略時は mode ごとの既定。decisions・luna は gpt-6-luna、llm_score は gpt-4o-mini、Bedrock の方式は BEDROCK_MODEL_ID）
   region: Bedrock のリージョン（省略時は BEDROCK_REGION、既定は us-east-1）
   prompts_from_head: true なら、プロンプトを git の HEAD の版から読む（既定は false＝作業ツリーの版）

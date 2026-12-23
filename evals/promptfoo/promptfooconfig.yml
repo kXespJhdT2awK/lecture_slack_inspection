@@ -49,6 +49,12 @@ providers:
       mode: bedrock_translate_or_v2
       model: us.amazon.nova-lite-v1:0
 
+  - id: file://provider.py
+    label: nova-lite-translate-or-v3
+    config:
+      mode: bedrock_translate_or_v3
+      model: us.amazon.nova-lite-v1:0
+
 # 投稿の本文をそのままプロバイダーに渡す
 prompts:
   - "{{text}}"
