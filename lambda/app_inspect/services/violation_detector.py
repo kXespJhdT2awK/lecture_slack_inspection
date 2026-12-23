@@ -26,6 +26,7 @@ DECISION_WARN_THRESHOLD = 0.5
 
 DEFAULT_BEDROCK_MODEL_ID = "us.amazon.nova-lite-v1:0"
 DEFAULT_BEDROCK_REGION = "us-east-1"
+BEDROCK_MODES = ("bedrock", "bedrock_multilingual")
 
 TOP_K = 3
 
@@ -106,7 +107,7 @@ def _render_template(template: str, **vars: str) -> str:
 
 
 def bedrock_enabled() -> bool:
-    return os.getenv("DETECTION_MODE", "").strip().lower() == "bedrock"
+    return os.getenv("DETECTION_MODE", "").strip().lower() in BEDROCK_MODES
 
 
 def bedrock_model_id() -> str:
@@ -158,7 +159,7 @@ class ViolationDetector:
         mode = mode_raw.strip().lower() if mode_raw else ""
         if not mode:
             mode = "auto"
-        elif mode not in ("auto", "llm_score", "decisions", "luna", "bedrock"):
+        elif mode not in ("auto", "llm_score", "decisions", "luna", *BEDROCK_MODES):
             logger.warning("Unknown detection mode '%s', falling back to 'auto'", mode_raw)
             mode = "auto"
 
@@ -215,9 +216,9 @@ class ViolationDetector:
         elif self.detection_mode == "luna":
             result = self._judge_by_chat_pipeline(text, articles)
             method = "Luna"
-        elif self.detection_mode == "bedrock":
+        elif self.detection_mode in BEDROCK_MODES:
             result = self._judge_by_chat_pipeline(text, articles, backend="bedrock")
-            method = "Bedrock"
+            method = "Bedrock Multilingual" if self.detection_mode == "bedrock_multilingual" else "Bedrock"
         else:
             result = self._judge_by_llm(text, articles)
             method = "LLM"
@@ -498,13 +499,19 @@ class ViolationDetector:
     def _judge_by_chat_pipeline(self, text: str, articles: list, backend: str = "luna") -> dict:
         articles_text = _articles_text(articles)
 
-        template = _load_prompt("judge_decision.txt")
-        part1 = _render_template(template, articles_text=articles_text).replace(
-            _DECISION_TEXT_PLACEHOLDER, text
-        )
-        part2 = _load_prompt("article_guide.txt")
-        part3 = _load_prompt("judge_decision_chat_output.txt")
-        prompt = part1 + part2 + part3
+        multilingual = self.detection_mode == "bedrock_multilingual"
+        if multilingual:
+            prompt = _render_template(
+                _load_prompt("judge_decision_multilingual.txt"),
+                articles_text=articles_text,
+                post_json=json.dumps({"original": text}, ensure_ascii=False),
+            )
+        else:
+            template = _load_prompt("judge_decision.txt")
+            prompt = _render_template(template, articles_text=articles_text).replace(
+                _DECISION_TEXT_PLACEHOLDER, text
+            )
+            prompt += _load_prompt("article_guide.txt") + _load_prompt("judge_decision_chat_output.txt")
 
         article_ids = [a["id"] for a in articles]
         response_format = {
@@ -562,8 +569,15 @@ class ViolationDetector:
                     candidate_ids = []
 
             if is_warn:
+                article_text = text
+                meaning = r.get("meaning")
+                if multilingual and isinstance(meaning, str) and meaning.strip():
+                    article_text = json.dumps(
+                        {"original": text, "stage1_english_interpretation": meaning},
+                        ensure_ascii=False,
+                    )
                 article_id, step2_reason = self._pick_article(
-                    text, candidate_ids, articles, step1_reason, backend
+                    article_text, candidate_ids, articles, step1_reason, backend
                 )
                 final_reason = f"[{backend}] {step2_reason}"
             else:

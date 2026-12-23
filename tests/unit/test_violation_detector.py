@@ -710,23 +710,28 @@ def _make_converse_response(data, stop_reason="end_turn"):
     }
 
 
-def test_bedrock_safe_uses_converse_without_openai(mocker, monkeypatch, tmp_articles_file):
-    monkeypatch.setenv("DETECTION_MODE", "bedrock")
+@pytest.mark.parametrize("mode,method", [
+    ("bedrock", "Bedrock"),
+    ("bedrock_multilingual", "Bedrock Multilingual"),
+])
+def test_bedrock_safe_uses_converse_without_openai(mocker, monkeypatch, tmp_articles_file, mode, method):
+    monkeypatch.setenv("DETECTION_MODE", f" {mode.upper()} ")
     monkeypatch.setenv("BEDROCK_MODEL_ID", "us.amazon.nova-micro-v1:0")
     monkeypatch.setenv("BEDROCK_REGION", "us-west-2")
     make_client = mocker.patch("app_inspect.services.violation_detector.boto3.client")
     make_client.return_value.converse.return_value = _make_converse_response(
         {"decision": "safe", "candidates": ["11-xiii"], "reason": "挨拶"}
     )
-    from app_inspect.services.violation_detector import create_bedrock_client
+    from app_inspect.services.violation_detector import bedrock_enabled, create_bedrock_client
 
+    assert bedrock_enabled()
     create_bedrock_client.cache_clear()
     try:
         result = ViolationDetector(None, "", tmp_articles_file).detect("こんにちは")
     finally:
         create_bedrock_client.cache_clear()
 
-    assert result.method == "Bedrock"
+    assert result.method == method
     assert result.is_violation is False
     assert result.article_id is None
     assert result.reason == "[bedrock] 挨拶"
@@ -735,7 +740,9 @@ def test_bedrock_safe_uses_converse_without_openai(mocker, monkeypatch, tmp_arti
     converse = make_client.return_value.converse
     converse.assert_called_once()
     assert converse.call_args.kwargs["modelId"] == "us.amazon.nova-micro-v1:0"
-    assert "こんにちは" in converse.call_args.kwargs["messages"][0]["content"][0]["text"]
+    prompt = converse.call_args.kwargs["messages"][0]["content"][0]["text"]
+    assert "こんにちは" in prompt
+    assert ("## Interpret before deciding" in prompt) == (mode == "bedrock_multilingual")
 
 
 @pytest.mark.parametrize("chosen,expected", [("11-v", "11-v"), ("unknown", "ws-rule")])
@@ -773,3 +780,41 @@ def test_bedrock_invalid_response_is_detection_error(tmp_articles_file, response
     assert result.article_id is None
     assert result.reason.startswith("LLM判定エラー")
     bedrock.converse.assert_called_once()
+
+
+@pytest.mark.parametrize("meaning", ["The author requests access on behalf of a colleague.", None])
+def test_bedrock_multilingual_uses_original_and_available_meaning(
+    tmp_articles_file, meaning,
+):
+    original = 'Ninaomba ufikiaji kwa niaba ya mwenzangu. "Saa sita"'
+    first = {"decision": "warn", "candidates": ["unknown", "ws-rule"], "reason": "許可のない申請"}
+    if meaning is not None:
+        first["meaning"] = meaning
+    bedrock = MagicMock()
+    bedrock.converse.side_effect = [
+        _make_converse_response(first),
+        _make_converse_response({"article_id": "ws-rule", "reason": "代理申請に該当"}),
+    ]
+    detector = ViolationDetector(
+        None, "", tmp_articles_file, "bedrock_multilingual", bedrock_client=bedrock,
+    )
+    result = detector.detect(original, extra_articles=[
+        {"id": "ws-rule", "article": "代理申請", "content": "代理申請を禁止する"},
+    ])
+
+    assert result.is_violation
+    assert result.article_id == "ws-rule"
+    assert bedrock.converse.call_count == 2
+    stage1, stage2 = [
+        call.kwargs["messages"][0]["content"][0]["text"] for call in bedrock.converse.call_args_list
+    ]
+    assert json.loads(stage1.split("## Post JSON\n", 1)[1]) == {"original": original}
+    assert "代理申請を禁止する" in stage1
+    assert "unknown" not in stage2
+    post_block = stage2.split("\n```\n", 2)[1]
+    if meaning is None:
+        assert post_block == original
+    else:
+        assert json.loads(post_block) == {
+            "original": original, "stage1_english_interpretation": meaning,
+        }
