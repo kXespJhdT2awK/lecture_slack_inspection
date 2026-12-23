@@ -1076,10 +1076,11 @@ def test_bedrock_translate_or_v3_safe_after_translation_skips_verification(tmp_a
 
 
 @pytest.mark.parametrize(("verification", "warn", "failed"), [
-    ({"decision": "safe", "quote": "許可が要りますか"}, False, False),
+    ({"decision": "safe", "safe_context": "rule_question", "quote": "許可が要りますか"}, False, False),
+    ({"decision": "safe", "safe_context": "other", "quote": "許可が要りますか"}, True, True),
     ({"decision": "warn", "quote": ""}, True, False),
-    ({"decision": "safe", "quote": ""}, True, True),
-    ({"decision": "safe", "quote": "May I proceed?"}, True, True),
+    ({"decision": "safe", "safe_context": "rule_question", "quote": ""}, True, True),
+    ({"decision": "safe", "safe_context": "rule_question", "quote": "May I proceed?"}, True, True),
     ({"decision": "unknown", "quote": "許可が要りますか"}, True, True),
     (TimeoutError("converse timeout"), True, True),
 ])
@@ -1102,12 +1103,15 @@ def test_bedrock_translate_or_v3_verifies_original_only_warning(tmp_articles_fil
     assert result.article_id == ("11-v" if warn else None)
     assert result.verification_failed is failed
     assert bedrock.converse.call_count == (4 if warn else 3)
-    _, v2_call, check, *article_calls = bedrock.converse.call_args_list
+    _, v2_call, check, *_ = bedrock.converse.call_args_list
     v2_prompt = v2_call.kwargs["messages"][0]["content"][0]["text"]
     assert json.loads(v2_prompt.split("## 投稿 JSON\n", 1)[1]) == {"post": post}
-    assert "verbatim" in check.kwargs["system"][0]["text"]
+    assert "copied exactly" in check.kwargs["system"][0]["text"]
     assert post not in check.kwargs["system"][0]["text"]
-    assert json.loads(check.kwargs["messages"][0]["content"][0]["text"]) == {"original": post}
+    payload = json.loads(check.kwargs["messages"][0]["content"][0]["text"])
+    assert payload["original"] == post
+    assert payload["suspected_conduct"] == "v2判定"
+    assert "11-v" in payload["rules"]
     if not warn:
         assert verification["quote"] in result.reason
 
@@ -1134,5 +1138,7 @@ def test_bedrock_translate_or_v3_verifies_translation_warning_with_both_texts(tm
     *_, check, article = bedrock.converse.call_args_list
     assert bedrock.converse.call_count == 6
     expected = {"original": post, "english_translation": translation}
-    assert json.loads(check.kwargs["messages"][0]["content"][0]["text"]) == expected
+    payload = json.loads(check.kwargs["messages"][0]["content"][0]["text"])
+    assert {key: payload[key] for key in expected} == expected
+    assert payload["suspected_conduct"] == "英訳判定"
     assert json.loads(article.kwargs["messages"][0]["content"][0]["text"].split("\n```\n", 2)[1]) == expected

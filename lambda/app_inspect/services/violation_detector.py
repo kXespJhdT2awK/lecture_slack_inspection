@@ -46,6 +46,10 @@ _RESPONSE_FORMAT_PATH = os.path.join(_PROMPTS_DIR, "judge_violation.response_for
 
 _DECISION_TEXT_PLACEHOLDER = "(input の投稿)"
 _AUTHOR_VERIFICATION_PROMPT = "verify_author_conduct.txt"
+_AUTHOR_SAFE_CONTEXTS = (
+    "rule_question", "third_party_report", "approved_announcement",
+    "permitted_exchange", "self_introduction", "quotation_for_discussion",
+)
 
 _RESPONSE_FORMAT_CACHE: Optional[dict] = None
 
@@ -557,9 +561,10 @@ class ViolationDetector:
         # can still supply evidence, but the original is retained for article selection.
         return translation
 
-    def _verify_author_conduct(self, original: str, post: dict) -> dict:
+    def _verify_author_conduct(self, post: dict, articles: list, suspected_conduct: str) -> dict:
+        context = {"rules": _articles_text(articles), "suspected_conduct": suspected_conduct, **post}
         decision = self._request_bedrock_json(
-            json.dumps(post, ensure_ascii=False),
+            json.dumps(context, ensure_ascii=False),
             max_tokens=256,
             system=_load_prompt(_AUTHOR_VERIFICATION_PROMPT),
         )
@@ -567,8 +572,10 @@ class ViolationDetector:
         if (
             decision.get("decision") not in ("warn", "safe")
             or not isinstance(quote, str)
-            or (decision["decision"] == "safe" and not quote.strip())
-            or (quote and quote not in original)
+            or (quote and quote not in post["original"])
+            or (decision["decision"] == "safe" and (
+                decision.get("safe_context") not in _AUTHOR_SAFE_CONTEXTS or not quote.strip()
+            ))
         ):
             raise ValueError("Bedrock returned an invalid author verification")
         return decision
@@ -658,7 +665,7 @@ class ViolationDetector:
             if verify_disagreement and mode == "bedrock_translate_or_v2" and r["decision"] == "warn":
                 # Keep the v2 warning if verification cannot support clearing it.
                 try:
-                    verification = self._verify_author_conduct(text, post)
+                    verification = self._verify_author_conduct(post, articles, r["reason"])
                 except Exception as e:
                     logger.warning("Bedrock author verification failed: %s", type(e).__name__)
                     verification_failed = True
