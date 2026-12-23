@@ -79,7 +79,7 @@ for label in "$@"; do
         --max-concurrency 2 --no-cache --no-share --no-table \
         -o "$result" > "$log" 2>&1 || exit_status=$?
     auth_pattern='BEDROCK_AWS_CREDENTIALS_UNAVAILABLE|AccessDeniedException|ExpiredToken|UnauthorizedSSO|InvalidClientTokenId|UnrecognizedClientException'
-    if rg -qi "$auth_pattern" "$log" || { [[ -s "$result" ]] && rg -qi "$auth_pattern" "$result"; }; then
+    if rg -qi "$auth_pattern" "$log"; then
         echo "Bedrock の認証・認可に失敗しました。ログ $log" >&2
         exit 1
     fi
@@ -87,6 +87,34 @@ for label in "$@"; do
         echo "promptfoo の結果ファイルがありません（終了コード $exit_status）。ログ $log" >&2
         exit 1
     fi
+    "$PROMPTFOO_PYTHON" - "$run_dir" "$label" "$repeats" "$auth_pattern" <<'PYTHON'
+import json
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+
+import yaml
+
+run_dir = Path(sys.argv[1])
+label, repeats, auth_pattern = sys.argv[2:]
+result = json.loads((run_dir / f"{label}.json").read_text(encoding="utf-8"))
+items = result["results"]["results"]
+for item in items:
+    response = item.get("response") or {}
+    output = response.get("output")
+    errors = [item.get("error"), response.get("error")]
+    if isinstance(output, dict):
+        errors.append(output.get("error"))
+    if any(re.search(auth_pattern, str(error), re.IGNORECASE) for error in errors if error):
+        sys.exit(f"Bedrock の認証・認可に失敗しました。ログ {run_dir / f'{label}.log'}")
+
+cases = yaml.safe_load((run_dir / "testcases.yaml").read_text(encoding="utf-8"))
+expected = Counter({case["vars"]["id"]: int(repeats) for case in cases})
+actual = Counter(item["vars"]["id"] for item in items)
+if not expected or actual != expected:
+    sys.exit(f"投稿ごとの評価回数が指定と一致しません。ログ {run_dir / f'{label}.log'}")
+PYTHON
     "$PROMPTFOO_PYTHON" summarize.py "$result" --by-language \
         --csv "$run_dir/$label.csv" > "$run_dir/$label.md"
     echo "$run_dir/$label.md"
