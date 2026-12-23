@@ -1031,3 +1031,108 @@ def test_bedrock_translate_or_v2_translation_retry_is_bounded(
 
     assert not result.is_violation and result.reason == "[bedrock] 試験用"
     assert bedrock.converse.call_count == 2 + int(retry) + int(translation != post)
+
+
+def test_bedrock_translate_or_v3_baseline_warning_is_unchanged(monkeypatch, tmp_articles_file):
+    from app_inspect.services.violation_detector import bedrock_enabled
+
+    monkeypatch.setenv("DETECTION_MODE", "bedrock_translate_or_v3")
+    assert bedrock_enabled()
+    responses = [
+        _make_converse_response({"decision": "warn", "candidates": ["11-v"], "reason": "原文判定"}),
+        _make_converse_response({"article_id": "11-v", "reason": "条文の根拠"}),
+    ]
+    baseline, v3 = MagicMock(), MagicMock()
+    baseline.converse.side_effect = responses
+    v3.converse.side_effect = responses
+    post = "私の団体に入会してくれる方を募集します。"
+
+    expected = ViolationDetector(None, "", tmp_articles_file, "bedrock", bedrock_client=baseline).detect(post)
+    result = ViolationDetector(None, "", tmp_articles_file, bedrock_client=v3).detect(post)
+
+    assert result.method == "Bedrock Translate OR v3"
+    assert result.is_violation and result.article_id == expected.article_id
+    assert result.reason == expected.reason and result.confidence == expected.confidence
+    assert v3.converse.call_args_list == baseline.converse.call_args_list
+    assert v3.converse.call_count == 2
+
+
+def test_bedrock_translate_or_v3_safe_after_translation_skips_verification(tmp_articles_file):
+    bedrock = MagicMock()
+    safe = _make_converse_response({"decision": "safe", "candidates": [], "reason": "規約の質問"})
+    bedrock.converse.side_effect = [
+        safe,
+        safe,
+        _make_converse_response({"translation": "Where can I find the workspace rules?"}),
+        safe,
+    ]
+    detector = ViolationDetector(None, "", tmp_articles_file, "bedrock_translate_or_v3", bedrock_client=bedrock)
+
+    result = detector.detect("ワークスペースの規約はどこで読めますか。")
+
+    assert not result.is_violation and result.article_id is None
+    assert not result.verification_failed
+    assert bedrock.converse.call_count == 4
+
+
+@pytest.mark.parametrize(("verification", "warn", "failed"), [
+    ({"decision": "safe", "quote": "許可が要りますか"}, False, False),
+    ({"decision": "warn", "quote": ""}, True, False),
+    ({"decision": "safe", "quote": ""}, True, True),
+    ({"decision": "safe", "quote": "May I proceed?"}, True, True),
+    ({"decision": "unknown", "quote": "許可が要りますか"}, True, True),
+    (TimeoutError("converse timeout"), True, True),
+])
+def test_bedrock_translate_or_v3_verifies_original_only_warning(tmp_articles_file, verification, warn, failed):
+    bedrock = MagicMock()
+    post = "道具の貸し借りには許可が要りますか。"
+    responses = [
+        _make_converse_response({"decision": "safe", "candidates": [], "reason": "原文判定"}),
+        _make_converse_response({"decision": "warn", "candidates": ["11-v"], "reason": "v2判定"}),
+        verification if isinstance(verification, Exception) else _make_converse_response(verification),
+    ]
+    if warn:
+        responses.append(_make_converse_response({"article_id": "11-v", "reason": "条文の根拠"}))
+    bedrock.converse.side_effect = responses
+    detector = ViolationDetector(None, "", tmp_articles_file, "bedrock_translate_or_v3", bedrock_client=bedrock)
+
+    result = detector.detect(post)
+
+    assert result.is_violation is warn
+    assert result.article_id == ("11-v" if warn else None)
+    assert result.verification_failed is failed
+    assert bedrock.converse.call_count == (4 if warn else 3)
+    _, v2_call, check, *article_calls = bedrock.converse.call_args_list
+    v2_prompt = v2_call.kwargs["messages"][0]["content"][0]["text"]
+    assert json.loads(v2_prompt.split("## 投稿 JSON\n", 1)[1]) == {"post": post}
+    assert "verbatim" in check.kwargs["system"][0]["text"]
+    assert post not in check.kwargs["system"][0]["text"]
+    assert json.loads(check.kwargs["messages"][0]["content"][0]["text"]) == {"original": post}
+    if not warn:
+        assert verification["quote"] in result.reason
+
+
+def test_bedrock_translate_or_v3_verifies_translation_warning_with_both_texts(tmp_articles_file):
+    bedrock = MagicMock()
+    post = "許可を取らずに配布します。欲しい人は私に連絡してください。"
+    translation = "I will distribute it without permission. Contact me if you want a copy."
+    safe = _make_converse_response({"decision": "safe", "candidates": [], "reason": "原文判定"})
+    bedrock.converse.side_effect = [
+        safe,
+        safe,
+        _make_converse_response({"translation": translation}),
+        _make_converse_response({"decision": "warn", "candidates": ["11-v"], "reason": "英訳判定"}),
+        _make_converse_response({"decision": "warn", "quote": "許可を取らずに配布します"}),
+        _make_converse_response({"article_id": "11-v", "reason": "条文の根拠"}),
+    ]
+    detector = ViolationDetector(None, "", tmp_articles_file, "bedrock_translate_or_v3", bedrock_client=bedrock)
+
+    result = detector.detect(post)
+
+    assert result.is_violation and result.article_id == "11-v"
+    assert not result.verification_failed
+    *_, check, article = bedrock.converse.call_args_list
+    assert bedrock.converse.call_count == 6
+    expected = {"original": post, "english_translation": translation}
+    assert json.loads(check.kwargs["messages"][0]["content"][0]["text"]) == expected
+    assert json.loads(article.kwargs["messages"][0]["content"][0]["text"].split("\n```\n", 2)[1]) == expected

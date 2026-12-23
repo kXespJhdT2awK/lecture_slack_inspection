@@ -32,6 +32,7 @@ BEDROCK_METHODS = {
     "bedrock_multilingual": "Bedrock Multilingual",
     "bedrock_translate_or": "Bedrock Translate OR",
     "bedrock_translate_or_v2": "Bedrock Translate OR v2",
+    "bedrock_translate_or_v3": "Bedrock Translate OR v3",
 }
 BEDROCK_MODES = tuple(BEDROCK_METHODS)
 
@@ -44,6 +45,7 @@ _PROMPTS_DIR = os.path.join(_DATA_DIR, "prompts")
 _RESPONSE_FORMAT_PATH = os.path.join(_PROMPTS_DIR, "judge_violation.response_format.json")
 
 _DECISION_TEXT_PLACEHOLDER = "(input の投稿)"
+_AUTHOR_VERIFICATION_PROMPT = "verify_author_conduct.txt"
 
 _RESPONSE_FORMAT_CACHE: Optional[dict] = None
 
@@ -152,6 +154,7 @@ class DetectionResult:
     article_id: Optional[str]
     category: Optional[str]
     reason: str
+    verification_failed: bool = False
 
 
 class ViolationDetector:
@@ -260,6 +263,7 @@ class ViolationDetector:
             article_id=aid,
             category=category,
             reason=reason,
+            verification_failed=result.get("verification_failed", False),
         )
 
     def _normalize_article_id(self, article_id: Optional[str]) -> Optional[str]:
@@ -553,18 +557,34 @@ class ViolationDetector:
         # can still supply evidence, but the original is retained for article selection.
         return translation
 
+    def _verify_author_conduct(self, original: str, post: dict) -> dict:
+        decision = self._request_bedrock_json(
+            json.dumps(post, ensure_ascii=False),
+            max_tokens=256,
+            system=_load_prompt(_AUTHOR_VERIFICATION_PROMPT),
+        )
+        quote = decision.get("quote")
+        if (
+            decision.get("decision") not in ("warn", "safe")
+            or not isinstance(quote, str)
+            or (decision["decision"] == "safe" and not quote.strip())
+            or (quote and quote not in original)
+        ):
+            raise ValueError("Bedrock returned an invalid author verification")
+        return decision
+
     def _judge_chat_decision(
-        self, text: str, articles: list, response_format: dict, backend: str,
+        self, text: str, articles: list, response_format: dict, backend: str, mode: str,
     ) -> dict:
         articles_text = _articles_text(articles)
 
-        if self.detection_mode == "bedrock_multilingual":
+        if mode == "bedrock_multilingual":
             prompt = _render_template(
                 _load_prompt("judge_decision_multilingual.txt"),
                 articles_text=articles_text,
                 post_json=json.dumps({"original": text}, ensure_ascii=False),
             )
-        elif self.detection_mode == "bedrock_translate_or_v2":
+        elif mode == "bedrock_translate_or_v2":
             prompt = _render_template(
                 _load_prompt("judge_decision_translate_or_v2.txt"),
                 articles_text=articles_text,
@@ -611,22 +631,40 @@ class ViolationDetector:
         }
 
         try:
-            r = self._judge_chat_decision(text, articles, response_format, backend)
+            mode = self.detection_mode
+            verify_disagreement = mode == "bedrock_translate_or_v3"
+            initial_mode = "bedrock" if verify_disagreement else mode
+            r = self._judge_chat_decision(text, articles, response_format, backend, initial_mode)
             article_text = text
-            if (self.detection_mode in ("bedrock_translate_or", "bedrock_translate_or_v2")
-                    and r["decision"] == "safe"):
-                if self.detection_mode == "bedrock_translate_or_v2":
+            verification_failed = False
+
+            if verify_disagreement and r["decision"] == "safe":
+                mode = "bedrock_translate_or_v2"
+                r = self._judge_chat_decision(text, articles, response_format, backend, mode)
+
+            post = {"original": text}
+            if mode in ("bedrock_translate_or", "bedrock_translate_or_v2") and r["decision"] == "safe":
+                if mode == "bedrock_translate_or_v2":
                     translation = self._translate_post_to_english_v2(text)
                 else:
                     translation = self._translate_post_to_english(text)
                 if translation.strip() != text.strip():
-                    translated = self._judge_chat_decision(translation, articles, response_format, backend)
+                    translated = self._judge_chat_decision(translation, articles, response_format, backend, mode)
                     if translated["decision"] == "warn":
                         r = translated
-                        article_text = json.dumps(
-                            {"original": text, "english_translation": translation},
-                            ensure_ascii=False,
-                        )
+                        post["english_translation"] = translation
+                        article_text = json.dumps(post, ensure_ascii=False)
+
+            if verify_disagreement and mode == "bedrock_translate_or_v2" and r["decision"] == "warn":
+                # Keep the v2 warning if verification cannot support clearing it.
+                try:
+                    verification = self._verify_author_conduct(text, post)
+                except Exception as e:
+                    logger.warning("Bedrock author verification failed: %s", type(e).__name__)
+                    verification_failed = True
+                else:
+                    if verification["decision"] == "safe":
+                        r = {"decision": "safe", "candidates": [], "reason": verification["quote"]}
 
             is_warn = (r.get("decision") == "warn")
             step1_reason = r.get("reason", "")
@@ -673,6 +711,7 @@ class ViolationDetector:
                 "article_id": article_id,
                 "reason": final_reason,
                 "candidates": candidate_ids,
+                "verification_failed": verification_failed,
             }
         except Exception as e:
             error = e
