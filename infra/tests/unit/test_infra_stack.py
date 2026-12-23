@@ -92,6 +92,10 @@ def test_default_stack_has_no_bedrock_permissions():
         "us.amazon.nova-lite-v1:0", "us-east-1", ("us-east-1", "us-east-2", "us-west-2"),
     ),
     (
+        {"DETECTION_MODE": "bedrock_translate_or_v2"},
+        "us.amazon.nova-lite-v1:0", "us-east-1", ("us-east-1", "us-east-2", "us-west-2"),
+    ),
+    (
         {
             "DETECTION_MODE": "bedrock_multilingual",
             "BEDROCK_MODEL_ID": "us.amazon.nova-micro-v1:0",
