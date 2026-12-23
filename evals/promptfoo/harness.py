@@ -30,7 +30,10 @@ if str(REPO / "lambda") not in sys.path:
 import requests  # noqa: E402
 from botocore.exceptions import (  # noqa: E402
     ClientError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
     NoCredentialsError,
+    ReadTimeoutError,
     SSOTokenLoadError,
     TokenRetrievalError,
     UnauthorizedSSOTokenError,
@@ -258,10 +261,15 @@ class VoteDetector(vd.ViolationDetector):
 
     def _vote_stage(self, stage, call):
         for attempt in range(3):
+            first_call = len(_calls())
             try:
                 return call()
+            except (ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError) as error:
+                if attempt == 2:
+                    raise ValueError(f"{stage}: {type(error).__name__}") from None
             except ValueError:
-                stop_reason = _calls()[-1].get("stop_reason") if _calls() else None
+                attempt_calls = _calls()[first_call:]
+                stop_reason = attempt_calls[-1].get("stop_reason") if attempt_calls else None
                 if stop_reason in ("content_filtered", "guardrail_intervened"):
                     raise ValueError(f"{stage}: {stop_reason}") from None
                 if attempt == 2:
@@ -273,8 +281,12 @@ class VoteDetector(vd.ViolationDetector):
 
         if baseline is None:
             baseline = self._vote_stage("baseline", lambda: judge(text, "bedrock"))["decision"] == "warn"
-        orig = self._vote_stage("v2 original", lambda: judge(text, "bedrock_translate_or_v2"))
         errors = []
+        orig = None
+        try:
+            orig = self._vote_stage("v2 original", lambda: judge(text, "bedrock_translate_or_v2"))
+        except ValueError as error:
+            errors.append(str(error))
         changed = None
         trans = None
         try:
@@ -285,12 +297,14 @@ class VoteDetector(vd.ViolationDetector):
             errors.append(str(error))
         trans_warn = changed and trans is not None and trans["decision"] == "warn"
         post = {"original": text}
-        if trans_warn and orig["decision"] == "safe":
+        if trans_warn and (orig is None or orig["decision"] == "safe"):
             suspect = trans["reason"]
             post["english_translation"] = translation
-        else:
+        elif orig is not None:
             # With no v2 warning, use its original-text hypothesis for this forced call.
             suspect = orig["reason"]
+        else:
+            suspect = trans["reason"] if trans is not None else ""
 
         def verify():
             self.verifier_decision = None
@@ -309,7 +323,7 @@ class VoteDetector(vd.ViolationDetector):
             errors.append(str(error))
         votes = {
             "vote_baseline": int(baseline),
-            "vote_v2_orig": int(orig["decision"] == "warn"),
+            "vote_v2_orig": int(orig["decision"] == "warn") if orig is not None else None,
             "vote_v2_trans": int(trans["decision"] == "warn") if trans is not None else None,
             "vote_verifier": (int(self.verifier_decision == "warn")
                               if verification_valid is not None else None),

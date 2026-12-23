@@ -102,7 +102,7 @@ def operating_points(dataset, rows, previous):
     for key, ((_, expected, _), votes) in rows.items():
         baseline, orig, trans, verifier = (votes[name] for name in VOTES)
         translated_warn = False if votes["translation_changed"] is False else trans
-        v2 = orig or translated_warn
+        v2 = None if orig is None else orig or translated_warn
         v3 = baseline or (v2 and (verifier or not votes["verification_valid"]))
         decisions = {
             "baseline": baseline, "v2": v2, "v3": v3,
