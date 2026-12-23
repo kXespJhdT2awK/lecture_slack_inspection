@@ -39,8 +39,7 @@ from openai import OpenAI  # noqa: E402
 
 import app_inspect.services.violation_detector as vd  # noqa: E402
 
-MODELS = {"decisions": "gpt-6-luna", "luna": "gpt-6-luna", "llm_score": "gpt-4o-mini",
-          "bedrock": vd.DEFAULT_BEDROCK_MODEL_ID}
+MODELS = {"decisions": "gpt-6-luna", "luna": "gpt-6-luna", "llm_score": "gpt-4o-mini"}
 ERROR_PREFIX = "LLM判定エラー"
 TRANSIENT_STATUS = {429, 500, 502, 503, 504}
 RETRY_WAIT_SEC = 3.0
@@ -244,7 +243,7 @@ def cost_of(calls: list[dict]) -> float:
 def detect(text: str, mode: str = "decisions", model: str | None = None, retries: int = 2,
            prompts_from_head: bool = False, region: str | None = None) -> dict:
     """本番の ViolationDetector で 1 投稿を判定し、評価用の結果を返す（判定の失敗は error に入る）"""
-    if mode == "bedrock":
+    if mode in vd.BEDROCK_MODES:
         if _bedrock_auth_failed.is_set():
             raise RuntimeError(BEDROCK_AUTH_FAILURE)
         model = model or vd.bedrock_model_id()

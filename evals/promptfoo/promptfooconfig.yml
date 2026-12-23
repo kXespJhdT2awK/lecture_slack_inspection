@@ -21,6 +21,17 @@ providers:
       mode: bedrock
       model: us.amazon.nova-micro-v1:0
 
+  - id: file://provider.py
+    label: nova-lite-multilingual
+    config:
+      mode: bedrock_multilingual
+      model: us.amazon.nova-lite-v1:0
+  - id: file://provider.py
+    label: nova-micro-multilingual
+    config:
+      mode: bedrock_multilingual
+      model: us.amazon.nova-micro-v1:0
+
 # 投稿の本文をそのままプロバイダーに渡す
 prompts:
   - "{{text}}"

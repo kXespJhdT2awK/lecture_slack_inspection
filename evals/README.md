@@ -108,18 +108,26 @@ npx promptfoo eval --filter-providers "^decisions$" --max-concurrency 4 --filter
 
 ### Bedrock で評価する
 
-講座が指定した AWS プロファイルで実行します。Nova Lite は `us.amazon.nova-lite-v1:0`、Nova Micro は `us.amazon.nova-micro-v1:0` を使います。
+Node.js 24 と講座が指定した AWS プロファイルで実行します。SSO の有効性を確認してから評価を開始します。Nova Lite は `us.amazon.nova-lite-v1:0`、Nova Micro は `us.amazon.nova-micro-v1:0` を使います。
 
 ```bash
 export AWS_PROFILE=lecture-practical-ai-engineering
 export BEDROCK_REGION=us-east-1
+aws sts get-caller-identity --no-cli-pager
 npx promptfoo eval --filter-providers "^nova-lite$" --max-concurrency 4 --repeat 3 --no-cache -o output/nova-lite.json
 npx promptfoo eval --filter-providers "^nova-micro$" --max-concurrency 4 --no-cache -o output/nova-micro.json
+
+npx promptfoo eval --filter-providers "^nova-lite-multilingual$" --max-concurrency 4 --repeat 3 --no-cache -o output/nova-lite-multilingual.json
+npx promptfoo eval --filter-providers "^nova-micro-multilingual$" --max-concurrency 4 --no-cache -o output/nova-micro-multilingual.json
+../.venv/bin/python summarize.py output/nova-lite-multilingual.json --csv output/nova-lite-multilingual-summary.csv > output/nova-lite-multilingual-summary.md
+../.venv/bin/python summarize.py output/nova-micro-multilingual.json --csv output/nova-micro-multilingual-summary.csv > output/nova-micro-multilingual-summary.md
 ```
 
 各モデルを個別に `summarize.py` に渡します。アプリ側は `DETECTION_MODE=bedrock` で切り替えられます。`BEDROCK_MODEL_ID` の既定は Nova Lite、`BEDROCK_REGION` の既定は `us-east-1` です。評価では provider の `model` と `region` が環境変数より優先されます。Converse の実行には、利用する推論プロファイルと転送先のモデルへの `bedrock:InvokeModel` 権限が必要です。
 
 Bedrock は経路Bと同じプロンプトで警告の要否と条文候補を出し、警告する投稿だけ候補の中から条文を選びます。条文選択が失敗した場合は有効な候補の先頭を使います。Nova v1 では Decisions の P(warn) は得られません。`confidence` は経路 B と同じ固定値です。
+
+`DETECTION_MODE=bedrock_multilingual` は、警告判定と同じ応答の先頭で、判定に関わる投稿内容を短く英語にまとめます。すべての言語と混在投稿を同じ手順で扱い、原文と英語の解釈を参照して、投稿者が実際にした行為、勧誘、規約への質問、第三者の違反報告を区別します。警告時は条文選択にも原文と利用可能な英語の解釈を渡します。1 投稿あたりの Converse の呼び出しは、警告なしで 1 回、警告ありで 2 回です（評価ハーネスの再試行を除く）。
 
 ### 結果の見方
 
