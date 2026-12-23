@@ -1112,6 +1112,7 @@ def test_bedrock_translate_or_v3_verifies_original_only_warning(tmp_articles_fil
     assert payload["original"] == post
     assert payload["suspected_conduct"] == "v2判定"
     assert "11-v" in payload["rules"]
+    assert "11-xvi" in payload["moderation_guide"]
     if not warn:
         assert verification["quote"] in result.reason
 

@@ -562,7 +562,12 @@ class ViolationDetector:
         return translation
 
     def _verify_author_conduct(self, post: dict, articles: list, suspected_conduct: str) -> dict:
-        context = {"rules": _articles_text(articles), "suspected_conduct": suspected_conduct, **post}
+        context = {
+            "rules": _articles_text(articles),
+            "moderation_guide": _load_prompt("article_guide.txt"),
+            "suspected_conduct": suspected_conduct,
+            **post,
+        }
         decision = self._request_bedrock_json(
             json.dumps(context, ensure_ascii=False),
             max_tokens=256,
