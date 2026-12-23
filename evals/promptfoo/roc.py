@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import sys
 from collections import Counter, defaultdict
 from fractions import Fraction
 from pathlib import Path
@@ -47,18 +48,21 @@ def read_results(path):
         yield (variables["id"], repeat), (variables["language"], label, variables["text"]), output
 
 
-def read_votes(paths):
+def read_votes(paths, allow_incomplete=False):
     rows = {}
     for path in paths:
         for key, meta, output in read_results(path):
             votes = output.get("votes") or {}
-            missing = [name for name in VOTES if type(votes.get(name)) is not int or votes[name] not in (0, 1)]
-            if output.get("error") or missing:
+            fields = (*VOTES, "vote_baseline_trans") if "vote_baseline_trans" in votes else VOTES
+            if any(name not in votes or votes[name] not in (0, 1, None) for name in fields):
+                raise ValueError(f"{path}: invalid vote field for {key}")
+            missing = [name for name in fields if votes[name] is None]
+            if output.get("error") or (missing and not (allow_incomplete and votes.get("stage_errors"))):
                 raise ValueError(f"{path}: incomplete votes for {key}: {output.get('error') or missing}")
-            if any(type(votes.get(flag)) is not bool for flag in ("translation_changed", "verification_valid")):
+            flags = ("translation_changed", "verification_valid")
+            if any(flag not in votes or votes[flag] not in ((True, False, None) if missing else (True, False))
+                   for flag in flags):
                 raise ValueError(f"{path}: missing stage metadata for {key}")
-            if "vote_baseline_trans" in votes and votes["vote_baseline_trans"] not in (0, 1):
-                raise ValueError(f"{path}: invalid V1 translation vote for {key}")
             if key in rows:
                 raise ValueError(f"{path}: duplicate post/repeat {key}")
             rows[key] = (meta, votes)
@@ -96,8 +100,8 @@ def operating_points(dataset, rows, previous):
     if len(has_v1) != 1:
         raise ValueError(f"{dataset}: mixed V1 translation vote availability")
     for key, ((_, expected, _), votes) in rows.items():
-        baseline, orig, trans, verifier = (bool(votes[name]) for name in VOTES)
-        translated_warn = votes["translation_changed"] and trans
+        baseline, orig, trans, verifier = (votes[name] for name in VOTES)
+        translated_warn = False if votes["translation_changed"] is False else trans
         v2 = orig or translated_warn
         v3 = baseline or (v2 and (verifier or not votes["verification_valid"]))
         decisions = {
@@ -105,12 +109,14 @@ def operating_points(dataset, rows, previous):
             "translate_or_proxy": baseline or translated_warn,
         }
         if True in has_v1:
-            decisions["translate_or"] = baseline or bool(votes["vote_baseline_trans"])
+            decisions["translate_or"] = baseline or votes["vote_baseline_trans"]
         elif "translate_or" in previous:
             decisions["translate_or"] = previous["translate_or"][key]
         for mode, comparison in previous.items():
             decisions[f"previous:{mode}"] = comparison[key]
         for mode, decision in decisions.items():
+            if decision is None:
+                continue
             predictions[mode][expected, decision] += 1
             predictions[f"{mode}:repeat={key[1]}"][expected, decision] += 1
     single_repeat = len({repeat for _, repeat in rows}) == 1
@@ -134,6 +140,8 @@ def post_scores(rows):
         if len(metadata) != 1:
             raise ValueError(f"{post_id}: inconsistent language or label")
         _, expected, _ = metadata.pop()
+        if any(votes[name] is None for _, votes in observations.values() for name in VOTES):
+            continue
         totals = {name: sum(votes[name] for _, votes in observations.values()) for name in VOTES}
         totals["sum"] = sum(totals.values())
         for name, total in totals.items():
@@ -169,6 +177,8 @@ def main():
     parser.add_argument("--dataset", action="append", required=True, metavar="NAME=JSON")
     parser.add_argument("--previous", action="append", default=[], metavar="NAME:MODE=JSON")
     parser.add_argument("--output", type=Path, default=Path(__file__).parent / "output" / "roc")
+    parser.add_argument("--allow-incomplete", action="store_true",
+                        help="Keep blank vote cells and use posts with every vote for the score ROC")
     args = parser.parse_args()
     datasets = defaultdict(list)
     comparisons = defaultdict(dict)
@@ -184,9 +194,12 @@ def main():
 
     vote_rows, points, aucs = [], [], []
     for dataset, paths in datasets.items():
-        rows = read_votes(paths)
+        rows = read_votes(paths, allow_incomplete=args.allow_incomplete)
         previous = read_previous(comparisons[dataset].items(), rows)
         scores = post_scores(rows)
+        n_posts = len({post_id for post_id, _ in rows})
+        if len(scores["sum"]) != n_posts:
+            print(f"{dataset}: score ROC includes {len(scores['sum'])}/{n_posts} complete posts", file=sys.stderr)
         for (post_id, repeat), ((language, expected, _), votes) in sorted(rows.items()):
             fields = (dataset, post_id, language, int(expected), repeat, *(votes[name] for name in VOTES))
             vote_rows.append(dict(zip(VOTE_FIELDS, fields)))

@@ -139,6 +139,8 @@ class RecordingBedrockClient:
                 rec.update(status=resp.get("ResponseMetadata", {}).get("HTTPStatusCode", 200),
                            sec=round(time.monotonic() - t0, 3),
                            **{"in": usage.get("inputTokens", 0), "out": usage.get("outputTokens", 0)})
+                if resp.get("stopReason") != "end_turn":
+                    rec["stop_reason"] = resp.get("stopReason")
                 _calls().append(rec)
                 return resp
 
@@ -259,6 +261,9 @@ class VoteDetector(vd.ViolationDetector):
             try:
                 return call()
             except ValueError:
+                stop_reason = _calls()[-1].get("stop_reason") if _calls() else None
+                if stop_reason in ("content_filtered", "guardrail_intervened"):
+                    raise ValueError(f"{stage}: {stop_reason}") from None
                 if attempt == 2:
                     raise ValueError(f"{stage}: invalid model response") from None
 
@@ -269,10 +274,16 @@ class VoteDetector(vd.ViolationDetector):
         if baseline is None:
             baseline = self._vote_stage("baseline", lambda: judge(text, "bedrock"))["decision"] == "warn"
         orig = self._vote_stage("v2 original", lambda: judge(text, "bedrock_translate_or_v2"))
-        translation = self._vote_stage("translation", lambda: self._translate_post_to_english_v2(text))
-        trans = self._vote_stage("v2 translated", lambda: judge(translation, "bedrock_translate_or_v2"))
-        changed = translation.strip() != text.strip()
-        trans_warn = changed and trans["decision"] == "warn"
+        errors = []
+        changed = None
+        trans = None
+        try:
+            translation = self._vote_stage("translation", lambda: self._translate_post_to_english_v2(text))
+            changed = translation.strip() != text.strip()
+            trans = self._vote_stage("v2 translated", lambda: judge(translation, "bedrock_translate_or_v2"))
+        except ValueError as error:
+            errors.append(str(error))
+        trans_warn = changed and trans is not None and trans["decision"] == "warn"
         post = {"original": text}
         if trans_warn and orig["decision"] == "safe":
             suspect = trans["reason"]
@@ -291,24 +302,36 @@ class VoteDetector(vd.ViolationDetector):
                 return False
             return True
 
-        verification_valid = self._vote_stage("verifier", verify)
+        verification_valid = None
+        try:
+            verification_valid = self._vote_stage("verifier", verify)
+        except ValueError as error:
+            errors.append(str(error))
         votes = {
             "vote_baseline": int(baseline),
             "vote_v2_orig": int(orig["decision"] == "warn"),
-            "vote_v2_trans": int(trans["decision"] == "warn"),
-            "vote_verifier": int(self.verifier_decision == "warn"),
+            "vote_v2_trans": int(trans["decision"] == "warn") if trans is not None else None,
+            "vote_verifier": (int(self.verifier_decision == "warn")
+                              if verification_valid is not None else None),
             "translation_changed": changed,
             "verification_valid": verification_valid,
         }
         if exact_translate_or:
             # V1 uses its own translator and the baseline judge on the translation.
             translated_baseline = False
-            if not baseline:
-                v1 = self._vote_stage("v1 translation", lambda: self._translate_post_to_english(text))
-                if v1.strip() != text.strip():
-                    verdict = self._vote_stage("v1 translated", lambda: judge(v1, "bedrock"))
-                    translated_baseline = verdict["decision"] == "warn"
-            votes["vote_baseline_trans"] = int(translated_baseline)
+            try:
+                if not baseline:
+                    v1 = self._vote_stage("v1 translation", lambda: self._translate_post_to_english(text))
+                    if v1.strip() != text.strip():
+                        verdict = self._vote_stage("v1 translated", lambda: judge(v1, "bedrock"))
+                        translated_baseline = verdict["decision"] == "warn"
+            except ValueError as error:
+                errors.append(str(error))
+                votes["vote_baseline_trans"] = None
+            else:
+                votes["vote_baseline_trans"] = int(translated_baseline)
+        if errors:
+            votes["stage_errors"] = errors
         return votes
 
 
