@@ -57,7 +57,7 @@ npx aws-cdk@2 synth
 
 ## 検出モードの設定
 
-`app_inspect` と `app_batch` の検出モードを CDK コンテキストの `DETECTION_MODE` で指定できます。Bedrock の選択肢は `bedrock`、`bedrock_translate_or`、`bedrock_translate_or_v2`、`bedrock_multilingual` です。コンテキストを省略した場合は、従来通り CloudFormation パラメータ `DetectionMode`（既定値 `auto`）を使います。
+`app_inspect` と `app_batch` の検出モードを CDK コンテキストの `DETECTION_MODE` で指定できます。Bedrock の選択肢は `bedrock`、`bedrock_translate_or`、`bedrock_translate_or_v2`、`bedrock_translate_or_v3`、`bedrock_multilingual` です。コンテキストを省略した場合は、従来通り CloudFormation パラメータ `DetectionMode`（既定値 `auto`）を使います。
 
 ```bash
 npx aws-cdk@2 synth --no-lookups -c DETECTION_MODE=bedrock_translate_or \

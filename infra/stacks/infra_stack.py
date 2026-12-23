@@ -16,7 +16,8 @@ from constructs import Construct
 
 OPENAI_DETECTION_MODES = ["auto", "llm_score", "decisions", "luna"]
 BEDROCK_DETECTION_MODES = (
-    "bedrock", "bedrock_translate_or", "bedrock_translate_or_v2", "bedrock_multilingual",
+    "bedrock", "bedrock_translate_or", "bedrock_translate_or_v2", "bedrock_translate_or_v3",
+    "bedrock_multilingual",
 )
 DEFAULT_BEDROCK_MODEL_ID = "us.amazon.nova-lite-v1:0"
 DEFAULT_BEDROCK_REGION = "us-east-1"
