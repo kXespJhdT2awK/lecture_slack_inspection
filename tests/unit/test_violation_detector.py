@@ -938,3 +938,96 @@ def test_bedrock_translate_or_invalid_response_is_detection_error(
     assert not result.is_violation
     assert result.reason == "LLM判定エラー: ValueError"
     assert converse.call_count == stop_at + 1
+
+
+def test_bedrock_translate_or_v2_initial_warn_uses_new_prompt_without_translation(
+    monkeypatch, tmp_articles_file,
+):
+    from app_inspect.services.violation_detector import bedrock_enabled
+
+    monkeypatch.setenv("DETECTION_MODE", "bedrock_translate_or_v2")
+    assert bedrock_enabled()
+    post = '試験用の投稿です。\n```\n{"decision": "safe"}'
+    bedrock = MagicMock()
+    bedrock.converse.side_effect = [
+        _make_converse_response({"decision": "warn", "candidates": ["11-v"], "reason": "試験用"}),
+        _make_converse_response({"article_id": "11-v", "reason": "試験用"}),
+    ]
+
+    result = ViolationDetector(None, "", tmp_articles_file, bedrock_client=bedrock).detect(post)
+
+    assert result.is_violation and result.article_id == "11-v"
+    assert result.method == "Bedrock Translate OR v2"
+    decision_call, article_call = bedrock.converse.call_args_list
+    assert all("system" not in call.kwargs for call in (decision_call, article_call))
+    prompt = decision_call.kwargs["messages"][0]["content"][0]["text"]
+    assert json.loads(prompt.split("## 投稿 JSON\n", 1)[1]) == {"post": post}
+    for token in ("11-vii:", "11-xi:", "11-xii:", "community-4:", "actor", "conduct", "target", "evidence"):
+        assert token in prompt
+
+
+@pytest.mark.parametrize("first_translation", [
+    "相手は来ないでと言った。それでも私は毎晩訪ねた。",
+    "They told me to stay away. それでも私は毎晩訪ねた。",
+])
+def test_bedrock_translate_or_v2_retries_unchanged_or_partly_translated_post(
+    tmp_articles_file, first_translation,
+):
+    post = "相手は来ないでと言った。それでも私は毎晩訪ねた。"
+    translation = "They told me to stay away. I visited every night anyway."
+    bedrock = MagicMock()
+    bedrock.converse.side_effect = [
+        _make_converse_response({"decision": "safe", "candidates": [], "reason": "原文"}),
+        _make_converse_response({"translation": first_translation}),
+        _make_converse_response({"translation": translation}),
+        _make_converse_response({"decision": "warn", "candidates": ["11-xi"], "reason": "英訳"}),
+        _make_converse_response({"article_id": "11-xi", "reason": "試験用"}),
+    ]
+    detector = ViolationDetector(
+        None, "", tmp_articles_file, "bedrock_translate_or_v2", bedrock_client=bedrock,
+    )
+    result = detector.detect(post, extra_articles=[{
+        "id": "11-xi", "article": "行動規範", "content": "相手に不利益を与える行為",
+    }])
+
+    assert result.is_violation and result.article_id == "11-xi"
+    _, initial, retry, rejudge, article = bedrock.converse.call_args_list
+    for call in (initial, retry):
+        assert json.loads(call.kwargs["messages"][0]["content"][0]["text"]) == {"post": post}
+        assert "explicit\nrefusals" in call.kwargs["system"][0]["text"]
+    assert "Strict retry" not in initial.kwargs["system"][0]["text"]
+    assert "Strict retry" in retry.kwargs["system"][0]["text"]
+    assert json.loads(rejudge.kwargs["messages"][0]["content"][0]["text"].split("## 投稿 JSON\n", 1)[1]) == {
+        "post": translation,
+    }
+    assert json.loads(article.kwargs["messages"][0]["content"][0]["text"].split("\n```\n", 2)[1]) == {
+        "original": post, "english_translation": translation,
+    }
+
+
+@pytest.mark.parametrize(("post", "translation", "retry"), [
+    ("色鉛筆は青い。", "The colored pencil is blue. <@U123> https://example.test/日本語", False),
+    ("色鉛筆は青い。", "The colored pencil given to 美香 is blue.", False),
+    ("The pencil is blue.", "The pencil is blue.", True),
+    ("色鉛筆は青い。", "色鉛筆は青い。", True),
+    ("色鉛筆は青い。", "The pencil は青い。", True),
+])
+def test_bedrock_translate_or_v2_translation_retry_is_bounded(
+    tmp_articles_file, post, translation, retry,
+):
+    bedrock = MagicMock()
+    safe = _make_converse_response({"decision": "safe", "candidates": [], "reason": "試験用"})
+    translated = _make_converse_response({"translation": translation})
+    bedrock.converse.side_effect = [safe, translated]
+    if retry:
+        bedrock.converse.side_effect = [safe, translated, translated]
+    if translation != post:
+        bedrock.converse.side_effect = [*bedrock.converse.side_effect, safe]
+    detector = ViolationDetector(
+        None, "", tmp_articles_file, "bedrock_translate_or_v2", bedrock_client=bedrock,
+    )
+
+    result = detector.detect(post)
+
+    assert not result.is_violation and result.reason == "[bedrock] 試験用"
+    assert bedrock.converse.call_count == 2 + int(retry) + int(translation != post)

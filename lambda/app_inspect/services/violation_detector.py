@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Optional
 
@@ -30,6 +31,7 @@ BEDROCK_METHODS = {
     "bedrock": "Bedrock",
     "bedrock_multilingual": "Bedrock Multilingual",
     "bedrock_translate_or": "Bedrock Translate OR",
+    "bedrock_translate_or_v2": "Bedrock Translate OR v2",
 }
 BEDROCK_MODES = tuple(BEDROCK_METHODS)
 
@@ -109,6 +111,16 @@ def _render_template(template: str, **vars: str) -> str:
     for k, v in vars.items():
         out = re.sub(r"{{\s*" + re.escape(k) + r"\s*}}", lambda _m: str(v), out)
     return out
+
+
+def _has_substantial_non_latin_text(text: str) -> bool:
+    # Slack references and URLs may contain names in any script. Slack link
+    # labels are visible to readers and may themselves contain untranslated prose.
+    text = re.sub(r"<[^<>|]+\|([^<>]+)>", r" \1 ", text)
+    text = re.sub(r"<[^<>]+>|https?://\S+", " ", text)
+    letters = [char for char in text if char.isalpha()]
+    non_latin = sum(not unicodedata.name(char, "").startswith("LATIN ") for char in letters)
+    return non_latin >= 3 and (non_latin >= 12 or 4 * non_latin >= len(letters))
 
 
 def bedrock_enabled() -> bool:
@@ -509,10 +521,12 @@ class ViolationDetector:
         content = (resp.choices[0].message.content or "").strip()
         return json.loads(content) if content else {}
 
-    def _translate_post_to_english(self, text: str) -> str:
+    def _translate_post_to_english(
+        self, text: str, *, system: Optional[str] = None,
+    ) -> str:
         response = self._request_bedrock_json(
             json.dumps({"post": text}, ensure_ascii=False),
-            system=_load_prompt("translate_post_to_english.txt"),
+            system=system if system is not None else _load_prompt("translate_post_to_english.txt"),
             max_tokens=4096,
         )
         translation = response.get("translation")
@@ -520,6 +534,23 @@ class ViolationDetector:
             raise ValueError("Bedrock returned an invalid translation")
         if text.strip() and not translation.strip():
             raise ValueError("Bedrock returned an empty translation")
+        return translation
+
+    def _translate_post_to_english_v2(self, text: str) -> str:
+        system = _load_prompt("translate_post_to_english_v2.txt")
+        translation = self._translate_post_to_english(text, system=system)
+        if translation.strip() == text.strip() or _has_substantial_non_latin_text(translation):
+            translation = self._translate_post_to_english(
+                text,
+                system=system + (
+                    "\nStrict retry: check every clause, including quotations, for untranslated"
+                    " wording. Translate all non-English prose into English. Preserve who did or"
+                    " said what to whom, stated refusals, and expressed intent. If the source is"
+                    " already English or has no translatable prose, copy it verbatim."
+                ),
+            )
+        # An unchanged reply needs no second judgment. A partly translated reply
+        # can still supply evidence, but the original is retained for article selection.
         return translation
 
     def _judge_chat_decision(
@@ -532,6 +563,12 @@ class ViolationDetector:
                 _load_prompt("judge_decision_multilingual.txt"),
                 articles_text=articles_text,
                 post_json=json.dumps({"original": text}, ensure_ascii=False),
+            )
+        elif self.detection_mode == "bedrock_translate_or_v2":
+            prompt = _render_template(
+                _load_prompt("judge_decision_translate_or_v2.txt"),
+                articles_text=articles_text,
+                post_json=json.dumps({"post": text}, ensure_ascii=False),
             )
         else:
             template = _load_prompt("judge_decision.txt")
@@ -576,8 +613,12 @@ class ViolationDetector:
         try:
             r = self._judge_chat_decision(text, articles, response_format, backend)
             article_text = text
-            if self.detection_mode == "bedrock_translate_or" and r["decision"] == "safe":
-                translation = self._translate_post_to_english(text)
+            if (self.detection_mode in ("bedrock_translate_or", "bedrock_translate_or_v2")
+                    and r["decision"] == "safe"):
+                if self.detection_mode == "bedrock_translate_or_v2":
+                    translation = self._translate_post_to_english_v2(text)
+                else:
+                    translation = self._translate_post_to_english(text)
                 if translation.strip() != text.strip():
                     translated = self._judge_chat_decision(translation, articles, response_format, backend)
                     if translated["decision"] == "warn":
