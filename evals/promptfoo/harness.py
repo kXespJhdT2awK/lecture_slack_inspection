@@ -109,6 +109,8 @@ class RecordingBedrockClient:
                 raise RuntimeError(BEDROCK_AUTH_FAILURE)
             t0 = time.monotonic()
             rec = {"api": "bedrock", "model": kw["modelId"], "in": 0, "cached": 0, "out": 0}
+            if kw.get("system"):
+                rec["stage"] = "translation"
             try:
                 resp = self._real.converse(**kw)
             except (NoCredentialsError, SSOTokenLoadError, TokenRetrievalError, UnauthorizedSSOTokenError):
@@ -279,7 +281,9 @@ def detect(text: str, mode: str = "decisions", model: str | None = None, retries
             continue
         sec = round(time.monotonic() - t0, 3)
         dec = next((c for c in attempt_calls if c.get("api") == "decisions" and c.get("status") == 200), {})
+        translation_called = any(c.get("stage") == "translation" for c in attempt_calls)
         return {"error": None, "is_violation": bool(res.is_violation), "article_id": res.article_id,
+                "translation_called": translation_called,
                 "confidence": res.confidence, "method": res.method, "latency_sec": sec,
                 "attempts": attempt + 1, "p_warn": dec.get("p_warn"), "article_top3": dec.get("article_top3"),
                 "calls": calls, "cost_usd": round(cost_of(calls), 7)}

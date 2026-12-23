@@ -32,6 +32,17 @@ providers:
       mode: bedrock_multilingual
       model: us.amazon.nova-micro-v1:0
 
+  - id: file://provider.py
+    label: nova-lite-translate-or
+    config:
+      mode: bedrock_translate_or
+      model: us.amazon.nova-lite-v1:0
+  - id: file://provider.py
+    label: nova-micro-translate-or
+    config:
+      mode: bedrock_translate_or
+      model: us.amazon.nova-micro-v1:0
+
 # 投稿の本文をそのままプロバイダーに渡す
 prompts:
   - "{{text}}"

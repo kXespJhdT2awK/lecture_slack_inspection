@@ -3,7 +3,7 @@
 本番の判定のコード（`lambda/app_inspect/services/violation_detector.py` の `ViolationDetector`）を、そのまま [promptfoo](https://promptfoo.dev) から呼んで評価します。
 プロンプトだけを評価するのではなく、本番と同じ 2 段の判定（Decisions API → 条文の選択、失敗時の予備経路）を通すので、評価の結果がそのまま本番の判定の精度になります。
 
-- 対象の方式: `decisions`（新方式・本番）、`luna`（予備経路だけ）、`llm_score`（旧方式）、`bedrock`（Nova Lite / Micro）。すべての方式は `ViolationDetector` で同じ指標を計測できます（下の「新しい方式を評価する」）
+- 対象の方式: `decisions`（新方式・本番）、`luna`（予備経路だけ）、`llm_score`（旧方式）、`bedrock`・`bedrock_multilingual`・`bedrock_translate_or`（Nova Lite / Micro）。すべての方式は `ViolationDetector` で同じ指標を計測できます（下の「新しい方式を評価する」）
 - データ: 発注書 PJT04 の評価用データセット（架空の投稿 354 件。6 言語の対訳と言語混在）。**リポジトリには置きません**
 
 ---
@@ -141,6 +141,11 @@ npx promptfoo view
 
 - promptfoo の合否（`Detection`）は「違反かどうかの一致」。判定の失敗は不合格になり、理由に「判定の失敗」と出る。**集計（`summarize.py`）では、失敗を取りこぼしと分けて数える**
 - `Article` は参考の指標（合否に入れない）。正しく警告した投稿だけを見る
+
+
+`DETECTION_MODE=bedrock_translate_or` は、原文を `bedrock` と同じプロンプトで判定します。原文で警告する場合はそのまま条文を選びます。警告しない場合は別の呼び出しで英訳し、文面が変わったときだけ、同じプロンプトで再判定します。英訳で警告する場合は、原文と英訳を使って条文を選びます。
+
+英訳の変更有無を使うため、フランス語やスワヒリ語などラテン文字で書く言語も対象になり、英語の投稿にも翻訳の呼び出しが 1 回加わります。翻訳や英訳の判定で応答が不正な場合は判定エラーとして記録します。評価では `nova-lite-translate-or` と `nova-micro-translate-or` を指定し、英訳の呼び出しを含む時間と費用を計測します。
 
 ---
 
