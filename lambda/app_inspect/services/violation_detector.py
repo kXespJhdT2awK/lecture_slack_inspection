@@ -26,7 +26,12 @@ DECISION_WARN_THRESHOLD = 0.5
 
 DEFAULT_BEDROCK_MODEL_ID = "us.amazon.nova-lite-v1:0"
 DEFAULT_BEDROCK_REGION = "us-east-1"
-BEDROCK_MODES = ("bedrock", "bedrock_multilingual")
+BEDROCK_METHODS = {
+    "bedrock": "Bedrock",
+    "bedrock_multilingual": "Bedrock Multilingual",
+    "bedrock_translate_or": "Bedrock Translate OR",
+}
+BEDROCK_MODES = tuple(BEDROCK_METHODS)
 
 TOP_K = 3
 
@@ -218,7 +223,7 @@ class ViolationDetector:
             method = "Luna"
         elif self.detection_mode in BEDROCK_MODES:
             result = self._judge_by_chat_pipeline(text, articles, backend="bedrock")
-            method = "Bedrock Multilingual" if self.detection_mode == "bedrock_multilingual" else "Bedrock"
+            method = BEDROCK_METHODS[self.detection_mode]
         else:
             result = self._judge_by_llm(text, articles)
             method = "LLM"
@@ -468,25 +473,33 @@ class ViolationDetector:
             "candidates": candidate_ids,
         }
 
+    def _request_bedrock_json(
+        self, prompt: str, *, max_tokens: int = 512, system: Optional[str] = None,
+    ) -> dict:
+        client = self.bedrock_client
+        if client is None:
+            client = create_bedrock_client(self.bedrock_region)
+        # Nova v1 は Structured Outputs 非対応。出力形式を指示し、呼び出し元で検証する。
+        request = {
+            "modelId": self.bedrock_model,
+            "messages": [{"role": "user", "content": [{"text": prompt}]}],
+            "inferenceConfig": {"maxTokens": max_tokens, "temperature": 0},
+        }
+        if system is not None:
+            request["system"] = [{"text": system}]
+        resp = client.converse(**request)
+        if resp.get("stopReason") != "end_turn":
+            raise ValueError(f"Bedrock did not finish the response ({resp.get('stopReason')})")
+        content = "".join(block.get("text", "") for block in resp["output"]["message"]["content"]).strip()
+        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", content, re.IGNORECASE | re.DOTALL)
+        data = json.loads(fenced.group(1) if fenced else content)
+        if not isinstance(data, dict):
+            raise ValueError("Bedrock did not return a JSON object")
+        return data
+
     def _request_json(self, prompt: str, response_format: dict, backend: str) -> dict:
         if backend == "bedrock":
-            client = self.bedrock_client
-            if client is None:
-                client = create_bedrock_client(self.bedrock_region)
-            # Nova v1 は Structured Outputs 非対応。出力形式を指示し、呼び出し元で検証する。
-            resp = client.converse(
-                modelId=self.bedrock_model,
-                messages=[{"role": "user", "content": [{"text": prompt}]}],
-                inferenceConfig={"maxTokens": 512, "temperature": 0},
-            )
-            if resp.get("stopReason") != "end_turn":
-                raise ValueError(f"Bedrock did not finish the response ({resp.get('stopReason')})")
-            content = "".join(block.get("text", "") for block in resp["output"]["message"]["content"]).strip()
-            fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", content, re.IGNORECASE | re.DOTALL)
-            data = json.loads(fenced.group(1) if fenced else content)
-            if not isinstance(data, dict):
-                raise ValueError("Bedrock did not return a JSON object")
-            return data
+            return self._request_bedrock_json(prompt)
 
         resp = self.client.chat.completions.create(
             model=self.judge_model,
@@ -496,11 +509,25 @@ class ViolationDetector:
         content = (resp.choices[0].message.content or "").strip()
         return json.loads(content) if content else {}
 
-    def _judge_by_chat_pipeline(self, text: str, articles: list, backend: str = "luna") -> dict:
+    def _translate_post_to_english(self, text: str) -> str:
+        response = self._request_bedrock_json(
+            json.dumps({"post": text}, ensure_ascii=False),
+            system=_load_prompt("translate_post_to_english.txt"),
+            max_tokens=4096,
+        )
+        translation = response.get("translation")
+        if response.keys() != {"translation"} or not isinstance(translation, str):
+            raise ValueError("Bedrock returned an invalid translation")
+        if text.strip() and not translation.strip():
+            raise ValueError("Bedrock returned an empty translation")
+        return translation
+
+    def _judge_chat_decision(
+        self, text: str, articles: list, response_format: dict, backend: str,
+    ) -> dict:
         articles_text = _articles_text(articles)
 
-        multilingual = self.detection_mode == "bedrock_multilingual"
-        if multilingual:
+        if self.detection_mode == "bedrock_multilingual":
             prompt = _render_template(
                 _load_prompt("judge_decision_multilingual.txt"),
                 articles_text=articles_text,
@@ -513,6 +540,17 @@ class ViolationDetector:
             )
             prompt += _load_prompt("article_guide.txt") + _load_prompt("judge_decision_chat_output.txt")
 
+        r = self._request_json(prompt, response_format, backend)
+        if backend == "bedrock" and (
+            r.get("decision") not in ("warn", "safe")
+            or not isinstance(r.get("reason"), str)
+            or not isinstance(r.get("candidates"), list)
+            or any(not isinstance(cid, str) for cid in r["candidates"])
+        ):
+            raise ValueError("Bedrock returned an invalid warning decision")
+        return r
+
+    def _judge_by_chat_pipeline(self, text: str, articles: list, backend: str = "luna") -> dict:
         article_ids = [a["id"] for a in articles]
         response_format = {
             "type": "json_schema",
@@ -536,16 +574,20 @@ class ViolationDetector:
         }
 
         try:
-            r = self._request_json(prompt, response_format, backend)
-            decision = r.get("decision")
-            if backend == "bedrock" and (
-                decision not in ("warn", "safe")
-                or not isinstance(r.get("reason"), str)
-                or not isinstance(r.get("candidates"), list)
-                or any(not isinstance(cid, str) for cid in r["candidates"])
-            ):
-                raise ValueError("Bedrock returned an invalid warning decision")
-            is_warn = (decision == "warn")
+            r = self._judge_chat_decision(text, articles, response_format, backend)
+            article_text = text
+            if self.detection_mode == "bedrock_translate_or" and r["decision"] == "safe":
+                translation = self._translate_post_to_english(text)
+                if translation.strip() != text.strip():
+                    translated = self._judge_chat_decision(translation, articles, response_format, backend)
+                    if translated["decision"] == "warn":
+                        r = translated
+                        article_text = json.dumps(
+                            {"original": text, "english_translation": translation},
+                            ensure_ascii=False,
+                        )
+
+            is_warn = (r.get("decision") == "warn")
             step1_reason = r.get("reason", "")
 
             valid_ids = {a["id"] for a in articles}
@@ -569,9 +611,9 @@ class ViolationDetector:
                     candidate_ids = []
 
             if is_warn:
-                article_text = text
                 meaning = r.get("meaning")
-                if multilingual and isinstance(meaning, str) and meaning.strip():
+                if (self.detection_mode == "bedrock_multilingual"
+                        and isinstance(meaning, str) and meaning.strip()):
                     article_text = json.dumps(
                         {"original": text, "stage1_english_interpretation": meaning},
                         ensure_ascii=False,

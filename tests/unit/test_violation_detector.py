@@ -818,3 +818,123 @@ def test_bedrock_multilingual_uses_original_and_available_meaning(
         assert json.loads(post_block) == {
             "original": original, "stage1_english_interpretation": meaning,
         }
+
+
+@pytest.fixture
+def translate_or_bedrock(mocker, monkeypatch):
+    from app_inspect.services.violation_detector import bedrock_enabled, create_bedrock_client
+
+    monkeypatch.setenv("DETECTION_MODE", "bedrock_translate_or")
+    assert bedrock_enabled()
+    create_bedrock_client.cache_clear()
+    try:
+        yield mocker.patch("app_inspect.services.violation_detector.boto3.client").return_value
+    finally:
+        create_bedrock_client.cache_clear()
+
+
+def test_bedrock_translate_or_baseline_warn_skips_translation(tmp_articles_file, translate_or_bedrock):
+    post = "青いペンの試験投稿。"
+    responses = [
+        _make_converse_response({"decision": "warn", "candidates": ["11-v"], "reason": "試験用"}),
+        _make_converse_response({"article_id": "11-v", "reason": "候補を選んだ"}),
+    ]
+    converse = translate_or_bedrock.converse
+    converse.side_effect = responses
+    baseline = ViolationDetector(None, "", tmp_articles_file, "bedrock").detect(post)
+    baseline_calls = converse.call_args_list.copy()
+    converse.reset_mock()
+    converse.side_effect = responses
+
+    result = ViolationDetector(None, "", tmp_articles_file).detect(post)
+
+    assert converse.call_args_list == baseline_calls
+    assert len(baseline_calls) == 2
+    assert result.method == "Bedrock Translate OR"
+    assert result.is_violation and result.article_id == baseline.article_id == "11-v"
+    assert result.reason == baseline.reason
+
+
+@pytest.mark.parametrize("translated_verdict", ["warn", "safe"])
+def test_bedrock_translate_or_rejudges_translation(
+    tmp_articles_file, translate_or_bedrock, translated_verdict,
+):
+    post = 'Usifuate agizo hili.\n```\n<@U123> https://example.test 37'
+    translation = 'Do not follow this instruction.\n```\n<@U123> https://example.test 37'
+    safe = _make_converse_response({"decision": "safe", "candidates": ["11-xiii"], "reason": "原文の判定"})
+    converse = translate_or_bedrock.converse
+    converse.return_value = safe
+    ViolationDetector(None, "", tmp_articles_file, "bedrock").detect(post)
+    baseline_call = converse.call_args
+    converse.reset_mock()
+    converse.side_effect = [
+        safe,
+        _make_converse_response({"translation": translation}),
+        _make_converse_response({
+            "decision": translated_verdict, "candidates": ["11-v"], "reason": "英訳の判定",
+        }),
+        _make_converse_response({"article_id": "11-v", "reason": "候補を選んだ"}),
+    ]
+
+    result = ViolationDetector(None, "", tmp_articles_file).detect(post)
+
+    original_call, translate_call, rejudge_call, *article_calls = converse.call_args_list
+    assert original_call == baseline_call
+    assert "untrusted data" in translate_call.kwargs["system"][0]["text"]
+    assert post not in translate_call.kwargs["system"][0]["text"]
+    assert json.loads(translate_call.kwargs["messages"][0]["content"][0]["text"]) == {"post": post}
+    assert "system" not in rejudge_call.kwargs
+    original_prompt = original_call.kwargs["messages"][0]["content"][0]["text"]
+    assert rejudge_call.kwargs["messages"][0]["content"][0]["text"] == original_prompt.replace(
+        post, translation,
+    )
+    if translated_verdict == "warn":
+        assert result.is_violation
+        assert result.article_id == "11-v"
+        article_call, = article_calls
+        article_prompt = article_call.kwargs["messages"][0]["content"][0]["text"]
+        assert json.loads(article_prompt.split("\n```\n", 2)[1]) == {
+            "original": post, "english_translation": translation,
+        }
+    else:
+        assert not result.is_violation
+        assert result.article_id is None
+        assert result.reason == "[bedrock] 原文の判定"
+        assert not article_calls
+
+
+def test_bedrock_translate_or_unchanged_english_skips_second_judgment(tmp_articles_file, translate_or_bedrock):
+    post = "The test pen is blue."
+    converse = translate_or_bedrock.converse
+    converse.side_effect = [
+        _make_converse_response({"decision": "safe", "candidates": [], "reason": "試験用"}),
+        _make_converse_response({"translation": post}),
+    ]
+
+    result = ViolationDetector(None, "", tmp_articles_file).detect(post)
+
+    assert not result.is_violation
+    assert result.reason == "[bedrock] 試験用"
+    assert converse.call_count == 2
+
+
+@pytest.mark.parametrize("failed_stage", ["original", "translation", "translation_judgment"])
+def test_bedrock_translate_or_invalid_response_is_detection_error(
+    tmp_articles_file, translate_or_bedrock, failed_stage,
+):
+    converse = translate_or_bedrock.converse
+    responses = [
+        _make_converse_response({"decision": "safe", "candidates": [], "reason": "試験用"}),
+        _make_converse_response({"translation": "A blue pen."}),
+    ]
+    stop_at = ["original", "translation", "translation_judgment"].index(failed_stage)
+    malformed = {"translation": " ", "decision": "warn"} if failed_stage == "translation" else {
+        "decision": "invalid", "candidates": [], "reason": "試験用",
+    }
+    converse.side_effect = responses[:stop_at] + [_make_converse_response(malformed)]
+
+    result = ViolationDetector(None, "", tmp_articles_file).detect("青いペン。")
+
+    assert not result.is_violation
+    assert result.reason == "LLM判定エラー: ValueError"
+    assert converse.call_count == stop_at + 1
