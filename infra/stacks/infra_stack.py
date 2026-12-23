@@ -14,6 +14,13 @@ from aws_cdk import (
 from constructs import Construct
 
 
+OPENAI_DETECTION_MODES = ["auto", "llm_score", "decisions", "luna"]
+BEDROCK_DETECTION_MODES = ("bedrock", "bedrock_translate_or", "bedrock_multilingual")
+DEFAULT_BEDROCK_MODEL_ID = "us.amazon.nova-lite-v1:0"
+DEFAULT_BEDROCK_REGION = "us-east-1"
+US_NOVA_REGIONS = ("us-east-1", "us-east-2", "us-west-2")
+
+
 class InfraStack(Stack):
     def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -140,14 +147,59 @@ class InfraStack(Stack):
             description="OpenAI model name for content moderation.",
         )
 
-        detection_mode = CfnParameter(
-            self,
-            "DetectionMode",
-            type="String",
-            default="auto",
-            allowed_values=["auto", "llm_score", "decisions", "luna"],
-            description="Violation detection mode (auto, llm_score, decisions, luna; auto resolves to llm_score if OPENAI_MODEL is gpt-4o-mini, otherwise decisions).",
-        )
+        detection_mode = self.node.try_get_context("DETECTION_MODE")
+        if detection_mode is None:
+            detection_mode = CfnParameter(
+                self,
+                "DetectionMode",
+                type="String",
+                default="auto",
+                allowed_values=OPENAI_DETECTION_MODES,
+                description="OpenAI violation detection mode when DETECTION_MODE context is unset.",
+            ).value_as_string
+        else:
+            detection_mode = str(detection_mode).strip().lower()
+            if detection_mode not in (*OPENAI_DETECTION_MODES, *BEDROCK_DETECTION_MODES):
+                raise ValueError(f"Unsupported DETECTION_MODE: {detection_mode!r}")
+
+        detector_env = {"DETECTION_MODE": detection_mode}
+        use_bedrock = detection_mode in BEDROCK_DETECTION_MODES
+        if use_bedrock:
+            model_id = self.node.try_get_context("BEDROCK_MODEL_ID") or DEFAULT_BEDROCK_MODEL_ID
+            bedrock_region = self.node.try_get_context("BEDROCK_REGION") or DEFAULT_BEDROCK_REGION
+            # AWS documents the destination Regions for each (profile, source Region).
+            # Nova Lite also routes to N. California when invoked from there.
+            if model_id == DEFAULT_BEDROCK_MODEL_ID and bedrock_region == "us-west-1":
+                destination_regions = (*US_NOVA_REGIONS, "us-west-1")
+            elif (
+                model_id in (DEFAULT_BEDROCK_MODEL_ID, "us.amazon.nova-micro-v1:0")
+                and bedrock_region in US_NOVA_REGIONS
+            ):
+                destination_regions = US_NOVA_REGIONS
+            else:
+                raise ValueError(
+                    f"Unsupported BEDROCK_MODEL_ID and BEDROCK_REGION: {model_id!r}, {bedrock_region!r}"
+                )
+
+            detector_env.update(BEDROCK_MODEL_ID=model_id, BEDROCK_REGION=bedrock_region)
+            profile_arn = (
+                f"arn:{self.partition}:bedrock:{bedrock_region}:{self.account}:inference-profile/{model_id}"
+            )
+            foundation_model_id = model_id.removeprefix("us.")
+            bedrock_policies = (
+                iam.PolicyStatement(actions=["bedrock:InvokeModel"], resources=[profile_arn]),
+                iam.PolicyStatement(
+                    actions=["bedrock:InvokeModel"],
+                    resources=[
+                        f"arn:{self.partition}:bedrock:{region}::foundation-model/{foundation_model_id}"
+                        for region in destination_regions
+                    ],
+                    conditions={"StringEquals": {"bedrock:InferenceProfileArn": profile_arn}},
+                ),
+            )
+        else:
+            detector_env["OPENAI_API_KEY_PARAM_NAME"] = openai_api_key_param_name.value_as_string
+            bedrock_policies = ()
 
         min_severity_to_alert = CfnParameter(
             self,
@@ -196,7 +248,6 @@ class InfraStack(Stack):
             environment={
                 "SLACK_INSTALLATION_PARAM_PREFIX": slack_installation_param_prefix.value_as_string,
                 "SLACK_SIGNING_SECRET_PARAM_NAME": slack_signing_secret_param_name.value_as_string,
-                "OPENAI_API_KEY_PARAM_NAME": openai_api_key_param_name.value_as_string,
                 "NOTION_API_KEY_PARAM_NAME": notion_api_key_param_name.value_as_string,
                 "NOTION_DB_ID": notion_db_id.value_as_string,
                 "NOTION_TEMPLATE_DB_ID": notion_template_db_id.value_as_string,
@@ -204,7 +255,7 @@ class InfraStack(Stack):
                 "NOTION_HEALTH_DB_ID": notion_health_db_id.value_as_string,
                 "NOTION_WS_LIST_DB_ID": notion_ws_list_db_id.value_as_string,
                 "OPENAI_MODEL": openai_model.value_as_string,
-                "DETECTION_MODE": detection_mode.value_as_string,
+                **detector_env,
                 "MIN_SEVERITY_TO_ALERT": min_severity_to_alert.value_as_string,
                 "USE_MOCK_OPENAI": "false",
             },
@@ -325,11 +376,10 @@ class InfraStack(Stack):
             log_retention=logs.RetentionDays.ONE_WEEK,
             environment={
                 "SLACK_INSTALLATION_PARAM_PREFIX": slack_installation_param_prefix.value_as_string,
-                "OPENAI_API_KEY_PARAM_NAME": openai_api_key_param_name.value_as_string,
                 "NOTION_API_KEY_PARAM_NAME": notion_api_key_param_name.value_as_string,
                 "NOTION_DB_ID": notion_db_id.value_as_string,
                 "NOTION_ARTICLES_DB_ID": notion_articles_db_id.value_as_string,
-                "DETECTION_MODE": detection_mode.value_as_string,
+                **detector_env,
                 "USE_MOCK_OPENAI": "false",
                 "BATCH_MAX_MESSAGES_PER_INVOKE": "2000",
                 "BATCH_SLEEP_MS": "100",
@@ -372,20 +422,20 @@ class InfraStack(Stack):
             f"{slack_installation_param_prefix.value_as_string}/*"
         )
 
-        runtime_policy = iam.PolicyStatement(
-            actions=["ssm:GetParameter"],
-            resources=[
-                installation_param_arn,
-                get_param_arn(slack_signing_secret_param_name.value_as_string),
-                get_param_arn(openai_api_key_param_name.value_as_string),
-                get_param_arn(notion_api_key_param_name.value_as_string),
-            ],
-        )
+        runtime_param_arns = [
+            installation_param_arn,
+            get_param_arn(slack_signing_secret_param_name.value_as_string),
+            get_param_arn(notion_api_key_param_name.value_as_string),
+        ]
+        if not use_bedrock:
+            runtime_param_arns.append(get_param_arn(openai_api_key_param_name.value_as_string))
+        runtime_policy = iam.PolicyStatement(actions=["ssm:GetParameter"], resources=runtime_param_arns)
+        for function in (lambda_a, lambda_b, lambda_d, lambda_e):
+            function.add_to_role_policy(runtime_policy)
 
-        lambda_a.add_to_role_policy(runtime_policy)
-        lambda_b.add_to_role_policy(runtime_policy)
-        lambda_d.add_to_role_policy(runtime_policy)
-        lambda_e.add_to_role_policy(runtime_policy)
+        for function in (lambda_a, lambda_e):
+            for policy in bedrock_policies:
+                function.add_to_role_policy(policy)
 
         oauth_policy = iam.PolicyStatement(
             actions=["ssm:GetParameter", "ssm:PutParameter"],
