@@ -10,9 +10,10 @@ from openai import OpenAI
 
 from common.observability import build_context, log_info, log_error, emit_metric, Timer
 from common.notion_client import NotionClient
-from app_inspect.services.violation_detector import bedrock_enabled
+from app_inspect.services.violation_detector import REVIEW_RESERVE_SECONDS, bedrock_enabled
 from app_inspect.services.moderation import run_moderation
-from app_inspect.services.models import severity_rank, ModerationResult
+from app_inspect.services.models import InspectEvent, ModerationResult
+from app_inspect.services.undetermined import report_undetermined
 from .services.config import load_config
 from .services.scanner import iter_channel_messages
 
@@ -20,6 +21,7 @@ SERVICE = "app_batch"
 
 
 def lambda_handler(event: dict, context: Any) -> dict:
+    remaining_time_ms = getattr(context, "get_remaining_time_in_millis", None)
     ctx = build_context(event, context, service=SERVICE)
     timer = Timer()
     log_info(ctx, action="batch_start", payload=event)
@@ -41,10 +43,16 @@ def lambda_handler(event: dict, context: Any) -> dict:
 
         scanned = 0
         violations = 0
+        undetermined = 0
         duplicates = 0
         next_oldest: Optional[str] = None
 
         for msg in iter_channel_messages(slack, channel_id, oldest=oldest, latest=latest, sleep_ms=cfg.sleep_ms):
+            if remaining_time_ms and remaining_time_ms() <= REVIEW_RESERVE_SECONDS * 1000:
+                next_oldest = msg.get("ts")
+                log_info(ctx, action="batch_time_budget_reached", next_oldest=next_oldest)
+                break
+
             if scanned >= cfg.max_messages_per_invoke:
                 next_oldest = msg.get("ts")
                 log_info(ctx, action="max_reached", next_oldest=next_oldest)
@@ -55,7 +63,23 @@ def lambda_handler(event: dict, context: Any) -> dict:
             if not text:
                 continue
 
-            result = _moderate(cfg, openai_client, text)
+            result = _moderate(cfg, openai_client, text, remaining_time_ms)
+            if result.undetermined is True:
+                undetermined += 1
+                if dry_run:
+                    log_info(ctx, action="dry_run_undetermined", ts=msg.get("ts"))
+                else:
+                    inspect_event = InspectEvent(
+                        kind="new_message",
+                        team_id=team_id,
+                        channel_id=channel_id,
+                        user_id=msg.get("user", ""),
+                        message_ts=msg["ts"],
+                        text=text,
+                    )
+                    report_undetermined(ctx, cfg, notion, inspect_event, result)
+                continue
+
             if not result.is_violation:
                 continue
 
@@ -84,6 +108,7 @@ def lambda_handler(event: dict, context: Any) -> dict:
 
         emit_metric(ctx, "BatchScanned", scanned)
         emit_metric(ctx, "BatchViolations", violations)
+        emit_metric(ctx, "BatchUndetermined", undetermined)
         emit_metric(ctx, "BatchDuplicates", duplicates)
         emit_metric(ctx, "BatchTotalMs", timer.ms(), unit="Milliseconds")
 
@@ -91,6 +116,7 @@ def lambda_handler(event: dict, context: Any) -> dict:
             "ok": True,
             "scanned": scanned,
             "violations": violations,
+            "undetermined": undetermined,
             "duplicates": duplicates,
             "dry_run": dry_run,
             "next_oldest": next_oldest,
@@ -103,7 +129,7 @@ def lambda_handler(event: dict, context: Any) -> dict:
         return _error(str(e))
 
 
-def _moderate(cfg, openai_client, text: str) -> ModerationResult:
+def _moderate(cfg, openai_client, text: str, remaining_time_ms=None) -> ModerationResult:
     if cfg.use_mock_openai:
         is_mock = "違反" in text
         return ModerationResult(
@@ -120,6 +146,7 @@ def _moderate(cfg, openai_client, text: str) -> ModerationResult:
         openai_client,
         cfg.openai_model,
         text,
+        **({"remaining_time_ms": remaining_time_ms} if remaining_time_ms else {}),
     )
     if result.is_violation:
         result = ModerationResult(

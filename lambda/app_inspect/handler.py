@@ -29,6 +29,7 @@ def _decode_body(event: dict) -> str:
 
 def _build_moderation_executor(
     context: Any, cfg: Any, notion: NotionClient, team_id: str,
+    remaining_time_ms: Callable[[], int] | None = None,
 ) -> Callable[[str], ModerationResult]:
     def _moderate(text: str) -> ModerationResult:
         log_info(context, action="start_moderation", text_length=len(text))
@@ -73,6 +74,7 @@ def _build_moderation_executor(
                 cfg.openai_model,
                 text,
                 extra_articles=extra_articles,
+                remaining_time_ms=remaining_time_ms,
             )
 
         emit_metric(context, "InferenceLatencyMs", inference_timer.ms(), unit="Milliseconds")
@@ -82,6 +84,7 @@ def _build_moderation_executor(
 
 
 def lambda_handler(event: dict, context: Any) -> dict:
+    remaining_time_ms = getattr(context, "get_remaining_time_in_millis", None)
     context = build_context(event, context, service=SERVICE)
     total_timer = Timer()
     log_info(context, action="request_received")
@@ -149,7 +152,9 @@ def lambda_handler(event: dict, context: Any) -> dict:
             articles_db_id=cfg.notion_articles_db_id,
             ws_list_db_id=cfg.notion_ws_list_db_id,
         )
-        moderate_text = _build_moderation_executor(context, cfg, notion, team_id)
+        moderate_text = _build_moderation_executor(
+            context, cfg, notion, team_id, remaining_time_ms,
+        )
 
         if inspect_event.kind == "new_message":
             response = handle_new_message(

@@ -15,6 +15,7 @@ class ModerationResult:
     confidence: float = 0.0
     article_id: str | None = None
     method: str | None = None
+    undetermined: bool = False
 
 
 @dataclass(frozen=True)
@@ -51,7 +52,8 @@ def normalize_result(raw: dict) -> ModerationResult:
     rationale = str(raw.get("rationale", ""))[:800]
 
     recommended_reply = str(raw.get("recommended_reply", "")).strip()[:600]
-    if not recommended_reply:
+    undetermined = raw.get("undetermined") is True
+    if not recommended_reply and not undetermined:
         recommended_reply = (
             "この投稿はガイドラインに抵触する可能性があります。"
             "内容をご確認の上、削除または修正をお願いします。"
@@ -70,6 +72,7 @@ def normalize_result(raw: dict) -> ModerationResult:
         confidence=raw.get("confidence", 0.0),
         article_id=raw.get("article_id"),
         method=method,
+        undetermined=undetermined,
     )
 
 

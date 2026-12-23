@@ -9,6 +9,7 @@ logger = logging.getLogger(__name__)
 _NOTION_API_BASE = "https://api.notion.com/v1"
 _SLACK_LINK_PATTERN = re.compile(r"slack\.com/archives/([A-Z0-9]+)/p(\d+)")
 _SLACK_WORKSPACE_PATTERN = re.compile(r"https://([^.]+)\.slack\.com/")
+UNDETERMINED_RESULT = "Undetermined"
 
 
 class NotionClient:
@@ -136,7 +137,7 @@ class NotionClient:
                 "property": "Message_TS",
                 "rich_text": {"equals": message_ts}
             })
-            return len(results) > 0
+            return any(not _is_undetermined(page) for page in results)
         except Exception as e:
             logger.error(f"Duplicate check failed: {e}")
             return False
@@ -151,7 +152,7 @@ class NotionClient:
                 "property": "Message_TS",
                 "rich_text": {"equals": message_ts},
             })
-            return results[0] if results else None
+            return next((page for page in results if not _is_undetermined(page)), None)
         except Exception as e:
             logger.error(f"Find violation by message_ts failed: {e}")
             return None
@@ -186,7 +187,9 @@ class NotionClient:
             "検出日時": {"date": {"start": datetime.now().isoformat()}},
             "判定結果": {"select": {"name": result}},
             "検出方法": {"select": {"name": method}},
-            "対応ステータス": {"select": {"name": "未対応"}},
+            "対応ステータス": {
+                "select": {"name": "判定不能" if result == UNDETERMINED_RESULT else "未対応"},
+            },
         }
 
         if message_ts:
@@ -512,3 +515,8 @@ class NotionClient:
         except Exception as e:
             logger.error("Health status write failed for %s: %s", lambda_name, e)
             return False
+
+
+def _is_undetermined(page: dict) -> bool:
+    result = (page.get("properties") or {}).get("判定結果") or {}
+    return (result.get("select") or {}).get("name") == UNDETERMINED_RESULT

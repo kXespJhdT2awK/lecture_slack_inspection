@@ -12,6 +12,7 @@ from ..components.slack_notifier import (
     send_new_violation_alert,
 )
 from .models import InspectEvent, ModerationResult, severity_rank
+from .undetermined import report_undetermined
 from .violation_transition import decide_edit_transition
 
 
@@ -168,6 +169,9 @@ def handle_new_message(
     moderate_text: Callable[[str], ModerationResult],
 ) -> dict:
     result = moderate_text(inspect_event.text)
+    if result.undetermined is True:
+        report_undetermined(context, cfg, notion, inspect_event, result)
+        return {"statusCode": 200, "body": "undetermined"}
 
     if not result.is_violation or severity_rank(result.severity) < severity_rank(cfg.min_severity_to_alert):
         log_info(context, action="judge", result="not_violation")
@@ -197,6 +201,9 @@ def handle_edited_message(
     moderate_text: Callable[[str], ModerationResult],
 ) -> dict:
     result = moderate_text(inspect_event.text)
+    if result.undetermined is True:
+        report_undetermined(context, cfg, notion, inspect_event, result)
+        return {"statusCode": 200, "body": "undetermined"}
     existing_page = notion.find_violation_by_message_ts(inspect_event.message_ts)
 
     decision = decide_edit_transition(

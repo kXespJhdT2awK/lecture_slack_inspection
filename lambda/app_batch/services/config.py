@@ -19,6 +19,7 @@ class BatchConfig:
 
     max_messages_per_invoke: int
     sleep_ms: int
+    alert_private_channel_id: str = ""
 
 
 def _get_env(name: str, default: str = "") -> str:
@@ -41,4 +42,5 @@ def load_config(team_id: str) -> BatchConfig:
         use_mock_openai=_get_env("USE_MOCK_OPENAI", default="false").lower() == "true",
         max_messages_per_invoke=int(_get_env("BATCH_MAX_MESSAGES_PER_INVOKE", default="2000")),
         sleep_ms=int(_get_env("BATCH_SLEEP_MS", default="100")),
+        alert_private_channel_id=get_parameter_by_name(f"{prefix}/{team_id}/alert_channel_id"),
     )

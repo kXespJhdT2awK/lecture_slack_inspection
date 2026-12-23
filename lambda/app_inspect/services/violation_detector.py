@@ -8,10 +8,12 @@ from functools import lru_cache
 import json
 import logging
 import os
+import random
 import re
+import time
 import unicodedata
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 import boto3
 import requests
@@ -35,6 +37,9 @@ BEDROCK_METHODS = {
     "bedrock_translate_or_v3": "Bedrock Translate OR v3",
 }
 BEDROCK_MODES = tuple(BEDROCK_METHODS)
+BEDROCK_RETRYABLE_ERRORS = {"ThrottlingException", "ServiceUnavailable", "ServiceUnavailableException"}
+REVIEW_RESERVE_SECONDS = 10
+MIN_REQUEST_SECONDS = 1
 
 TOP_K = 3
 
@@ -141,12 +146,28 @@ def bedrock_region() -> str:
     return os.getenv("BEDROCK_REGION") or DEFAULT_BEDROCK_REGION
 
 
-@lru_cache
-def create_bedrock_client(region: str):
+def _retry_setting(name: str, default: int, maximum: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+        if 0 <= value <= maximum:
+            return value
+    except ValueError:
+        pass
+    logger.warning("Invalid %s; using %s", name, default)
+    return default
+
+
+@lru_cache(maxsize=36)
+def create_bedrock_client(region: str, timeout: int = 35):
+    connect_timeout = min(5, timeout / 4)
     return boto3.client(
         "bedrock-runtime",
         region_name=region,
-        config=Config(connect_timeout=5, read_timeout=30, retries={"total_max_attempts": 1}),
+        config=Config(
+            connect_timeout=connect_timeout,
+            read_timeout=min(30, timeout - connect_timeout),
+            retries={"total_max_attempts": 1},
+        ),
     )
 
 
@@ -159,6 +180,7 @@ class DetectionResult:
     category: Optional[str]
     reason: str
     verification_failed: bool = False
+    undetermined: bool = False
 
 
 class ViolationDetector:
@@ -172,12 +194,14 @@ class ViolationDetector:
         bedrock_client=None,
         bedrock_model: Optional[str] = None,
         bedrock_region_name: Optional[str] = None,
+        remaining_time_ms: Callable[[], int] | None = None,
     ):
         self.client = openai_client
         self.judge_model = judge_model
         self.bedrock_client = bedrock_client
         self.bedrock_model = bedrock_model or bedrock_model_id()
         self.bedrock_region = bedrock_region_name or bedrock_region()
+        self.remaining_time_ms = remaining_time_ms
 
         mode_raw = detection_mode if detection_mode is not None else os.environ.get("DETECTION_MODE")
         mode = mode_raw.strip().lower() if mode_raw else ""
@@ -268,6 +292,7 @@ class ViolationDetector:
             category=category,
             reason=reason,
             verification_failed=result.get("verification_failed", False),
+            undetermined=result.get("undetermined", False),
         )
 
     def _normalize_article_id(self, article_id: Optional[str]) -> Optional[str]:
@@ -304,20 +329,26 @@ class ViolationDetector:
         response_format = _get_response_format()
 
         try:
-            resp = self.client.chat.completions.create(
+            resp = self._chat_client().chat.completions.create(
                 model=self.judge_model,
                 messages=messages,
                 response_format=response_format,
             )
 
             content = (resp.choices[0].message.content or "").strip()
-            r = json.loads(content) if content else {}
-
-            score = r.get("violation_score", 0)
+            r = json.loads(content)
+            if not isinstance(r, dict) or "violation_score" not in r:
+                raise ValueError("OpenAI response is missing violation_score")
+            score = r["violation_score"]
+            if type(score) is not int or not 0 <= score <= 100:
+                raise ValueError("OpenAI returned an invalid violation score")
+            confidence = float(r.get("confidence", 0.5))
+            if not 0 <= confidence <= 1:
+                raise ValueError("OpenAI returned invalid confidence")
 
             return {
                 "is_violation": score >= 51,
-                "confidence": r.get("confidence", 0.5),
+                "confidence": confidence,
                 "article_id": r.get("article_id"),
                 "category": r.get("category"),
                 "reason": r.get("reason", ""),
@@ -329,6 +360,7 @@ class ViolationDetector:
                 "article_id": None,
                 "category": None,
                 "reason": f"LLM判定エラー: {e}",
+                "undetermined": True,
             }
 
     def _choose_article(self, text: str, candidates: list[dict], backend: str = "luna") -> dict:
@@ -433,7 +465,7 @@ class ViolationDetector:
                 "Content-Type": "application/json",
             },
             json=payload,
-            timeout=DECISIONS_TIMEOUT_SECONDS,
+            timeout=self._request_timeout(DECISIONS_TIMEOUT_SECONDS),
         )
         resp.raise_for_status()
 
@@ -456,6 +488,8 @@ class ViolationDetector:
             raise ValueError("warn probability is missing in verdict answer")
 
         p_warn = float(p_warn)
+        if not 0 <= p_warn <= 1:
+            raise ValueError("Invalid warn probability in Decisions API response")
 
         article_ans = next((ans for ans in answers if ans.get("name") == "article"), None)
         if not article_ans:
@@ -493,12 +527,42 @@ class ViolationDetector:
             "candidates": candidate_ids,
         }
 
+    def _request_timeout(self, maximum: int, *, after_delay: float = 0) -> int:
+        if self.remaining_time_ms is None:
+            return maximum
+        seconds = self.remaining_time_ms() / 1000 - REVIEW_RESERVE_SECONDS - after_delay
+        if seconds < MIN_REQUEST_SECONDS:
+            raise TimeoutError("Lambda inference time budget exhausted")
+        return min(maximum, int(seconds))
+
+    def _chat_client(self):
+        if self.remaining_time_ms is None:
+            return self.client
+        return self.client.with_options(timeout=self._request_timeout(30), max_retries=0)
+
+    def _converse_with_retry(self, request: dict) -> dict:
+        max_retries = _retry_setting("BEDROCK_MAX_RETRIES", default=2, maximum=10)
+        base_delay = _retry_setting("BEDROCK_RETRY_BASE_MS", default=200, maximum=10000)
+        max_delay = _retry_setting("BEDROCK_RETRY_MAX_MS", default=1000, maximum=10000)
+
+        for attempt in range(max_retries + 1):
+            timeout = self._request_timeout(35)
+            client = self.bedrock_client
+            if client is None:
+                client = create_bedrock_client(self.bedrock_region, timeout)
+            try:
+                return client.converse(**request)
+            except ClientError as error:
+                code = error.response.get("Error", {}).get("Code")
+                if code not in BEDROCK_RETRYABLE_ERRORS or attempt >= max_retries:
+                    raise
+                delay = random.uniform(0, min(max_delay, base_delay * 2 ** attempt)) / 1000
+                self._request_timeout(35, after_delay=delay)
+                time.sleep(delay)
+
     def _request_bedrock_json(
         self, prompt: str, *, max_tokens: int = 512, system: Optional[str] = None,
     ) -> dict:
-        client = self.bedrock_client
-        if client is None:
-            client = create_bedrock_client(self.bedrock_region)
         # Nova v1 は Structured Outputs 非対応。出力形式を指示し、呼び出し元で検証する。
         request = {
             "modelId": self.bedrock_model,
@@ -507,7 +571,7 @@ class ViolationDetector:
         }
         if system is not None:
             request["system"] = [{"text": system}]
-        resp = client.converse(**request)
+        resp = self._converse_with_retry(request)
         if resp.get("stopReason") != "end_turn":
             raise ValueError(f"Bedrock did not finish the response ({resp.get('stopReason')})")
         content = "".join(block.get("text", "") for block in resp["output"]["message"]["content"]).strip()
@@ -521,13 +585,16 @@ class ViolationDetector:
         if backend == "bedrock":
             return self._request_bedrock_json(prompt)
 
-        resp = self.client.chat.completions.create(
+        resp = self._chat_client().chat.completions.create(
             model=self.judge_model,
             messages=[{"role": "user", "content": prompt}],
             response_format=response_format,
         )
         content = (resp.choices[0].message.content or "").strip()
-        return json.loads(content) if content else {}
+        data = json.loads(content)
+        if not isinstance(data, dict):
+            raise ValueError("OpenAI did not return a JSON object")
+        return data
 
     def _translate_post_to_english(
         self, text: str, *, system: Optional[str] = None,
@@ -610,13 +677,13 @@ class ViolationDetector:
             prompt += _load_prompt("article_guide.txt") + _load_prompt("judge_decision_chat_output.txt")
 
         r = self._request_json(prompt, response_format, backend)
-        if backend == "bedrock" and (
+        if (
             r.get("decision") not in ("warn", "safe")
             or not isinstance(r.get("reason"), str)
             or not isinstance(r.get("candidates"), list)
             or any(not isinstance(cid, str) for cid in r["candidates"])
         ):
-            raise ValueError("Bedrock returned an invalid warning decision")
+            raise ValueError("Model returned an invalid warning decision")
         return r
 
     def _judge_by_chat_pipeline(self, text: str, articles: list, backend: str = "luna") -> dict:
@@ -736,4 +803,5 @@ class ViolationDetector:
                 "article_id": None,
                 "category": None,
                 "reason": f"LLM判定エラー: {error}",
+                "undetermined": True,
             }

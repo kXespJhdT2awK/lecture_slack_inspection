@@ -1,8 +1,12 @@
-from typing import Optional
+import logging
+from typing import Callable, Optional
+
 from openai import OpenAI
+
 from .models import ModerationResult, normalize_result
 from .violation_detector import ViolationDetector
 
+logger = logging.getLogger(__name__)
 
 
 def _confidence_to_severity(confidence: float) -> str:
@@ -15,10 +19,12 @@ def _confidence_to_severity(confidence: float) -> str:
 
 
 def run_moderation(
-    client: OpenAI,
+    client: OpenAI | None,
     model: str,
     message_text: str,
     extra_articles: Optional[list] = None,
+    *,
+    remaining_time_ms: Callable[[], int] | None = None,
 ) -> ModerationResult:
     """違反検出: 全条文 (articles.json + extra_articles) を LLM に渡して判定。
 
@@ -29,6 +35,7 @@ def run_moderation(
         detector = ViolationDetector(
             openai_client=client,
             judge_model=model,
+            **({"remaining_time_ms": remaining_time_ms} if remaining_time_ms else {}),
         )
         result = detector.detect(message_text, extra_articles=extra_articles)
 
@@ -41,11 +48,13 @@ def run_moderation(
             "confidence": result.confidence,
             "article_id": result.article_id,
             "method": result.method,
+            "undetermined": getattr(result, "undetermined", False),
         })
     except Exception as e:
-        print(f"Detection error: {e}")
+        logger.warning("Detection failed: %s", type(e).__name__)
         return normalize_result({
             "is_violation": False,
-            "rationale": f"Error: {e}",
+            "rationale": f"LLM判定エラー: {type(e).__name__}",
+            "undetermined": True,
             "method": None,
         })

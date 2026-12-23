@@ -185,6 +185,10 @@ class InfraStack(Stack):
                 )
 
             detector_env.update(BEDROCK_MODEL_ID=model_id, BEDROCK_REGION=bedrock_region)
+            for key in ("BEDROCK_MAX_RETRIES", "BEDROCK_RETRY_BASE_MS", "BEDROCK_RETRY_MAX_MS"):
+                value = self.node.try_get_context(key)
+                if value is not None:
+                    detector_env[key] = str(value)
             profile_arn = (
                 f"arn:{self.partition}:bedrock:{bedrock_region}:{self.account}:inference-profile/{model_id}"
             )
